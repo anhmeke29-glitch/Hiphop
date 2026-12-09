@@ -1,5 +1,5 @@
--- Zaibeocuto x Traianimeirl | Standalone Hydra & Sea King Hop + Boss Fight Sea 2 v2.4
--- Upgraded Auto-Re-Execute (Delta iOS Queue Re-Arm + Local Cache Prefetch + Anti-Double-Boot Guard) | Hydra & Sea King Hop + Auto Fight + Auto Loot
+-- Zaibeocuto x Traianimeirl | Standalone Hydra & Sea King Hop + Boss Fight Sea 2 v2.5
+-- Bulletproof Loadstring Auto-Re-Execute (Single Clean QOT + 5x Retry Loader + Local Cache Fallback + HUD QOT Indicator)
 local function _vn(s)
 	return (string.gsub(s, "~(%x%x)", function(h)
 		return string.char(tonumber(h, 16))
@@ -207,11 +207,13 @@ end
 
 local function getQueueOnTeleportFn()
 	local g = (type(getgenv) == "function" and getgenv()) or _G
+	local f0 = (type(getfenv) == "function" and pcall(getfenv, 0) and getfenv(0)) or nil
 	return (type(queue_on_teleport) == "function" and queue_on_teleport)
 		or (type(queueonteleport) == "function" and queueonteleport)
 		or (type(queue_on_tp) == "function" and queue_on_tp)
 		or (type(g) == "table" and type(g.queue_on_teleport) == "function" and g.queue_on_teleport)
 		or (type(g) == "table" and type(g.queueonteleport) == "function" and g.queueonteleport)
+		or (type(f0) == "table" and type(f0.queue_on_teleport) == "function" and f0.queue_on_teleport)
 		or (type(syn) == "table" and type(syn.queue_on_teleport) == "function" and syn.queue_on_teleport)
 		or (type(fluxus) == "table" and type(fluxus.queue_on_teleport) == "function" and fluxus.queue_on_teleport)
 		or (type(krnl) == "table" and type(krnl.queue_on_teleport) == "function" and krnl.queue_on_teleport)
@@ -236,28 +238,26 @@ local function prefetchCacheAsync()
 end
 
 local function buildAutoReloadPayload()
-	-- Self-healing reload payload: prevents double-boot if Auto-Execute also ran, tries HttpGet -> request -> local Cache file
+	-- Resilient 5-attempt loader for mobile/Delta queue_on_teleport (retries HttpGet if network is still initializing + local cache fallback)
 	return string.format(
-		'if not game:IsLoaded() then pcall(function() game.Loaded:Wait() end) end; '
-		.. 'task.wait(1.5); '
-		.. 'local g = (type(getgenv) == "function" and getgenv()) or _G; '
-		.. 'if g._ZxTHydraHopJob == game.JobId then return end; '
-		.. 'local src = nil; '
-		.. 'local ok, body = pcall(function() return game:HttpGet(%q .. "?hop=" .. tostring(os.time())) end); '
-		.. 'if ok and type(body) == "string" and #body > 500 then src = body end; '
-		.. 'if not src and type(request) == "function" then '
-		.. 'local rok, r = pcall(request, { Url = %q .. "?hop=" .. tostring(os.time()), Method = "GET" }); '
-		.. 'if rok and type(r) == "table" and type(r.Body) == "string" and #r.Body > 500 then src = r.Body end end; '
-		.. 'if src then '
-		.. 'if type(writefile) == "function" then pcall(writefile, %q, src) end; '
-		.. 'loadstring(src)(); '
-		.. 'elseif type(isfile) == "function" and type(readfile) == "function" and isfile(%q) then '
-		.. 'loadstring(readfile(%q))(); '
-		.. 'end',
+		'task.spawn(function() '
+		.. 'repeat task.wait(0.25) until game:IsLoaded(); task.wait(2.0); '
+		.. 'local g=(type(getgenv)=="function" and getgenv()) or _G; '
+		.. 'if g._ZxTHydraHopJob==game.JobId then return end; '
+		.. 'local url=%q; local cf=%q; '
+		.. 'for i=1,5 do '
+		.. 'local ok,body=pcall(function() return game:HttpGet(url.."?hop="..tostring(os.time()).."_"..i) end); '
+		.. 'if ok and type(body)=="string" and #body>500 then '
+		.. 'if type(writefile)=="function" then pcall(writefile,cf,body) end; '
+		.. 'local fn=loadstring(body); if fn then fn(); return end; '
+		.. 'end; '
+		.. 'task.wait(1.8); '
+		.. 'end; '
+		.. 'if type(isfile)=="function" and type(readfile)=="function" and isfile(cf) then '
+		.. 'local fn=loadstring(readfile(cf)); if fn then fn() end; '
+		.. 'end; '
+		.. 'end)',
 		CONFIG.ReloadUrl,
-		CONFIG.ReloadUrl,
-		CONFIG.CacheScriptFile,
-		CONFIG.CacheScriptFile,
 		CONFIG.CacheScriptFile
 	)
 end
@@ -2315,7 +2315,7 @@ local function dumpSimpleValue(val, depth)
 end
 
 local function copyBrowserProbeLog()
-	local out = { "=== ZxT HOP v2.4 REMOTE PROBE ===" }
+	local out = { "=== ZxT HOP v2.5 REMOTE PROBE ===" }
 	local function add(s) table.insert(out, tostring(s)) end
 	add("PlaceId=" .. tostring(game.PlaceId) .. " | JobId=" .. tostring(game.JobId))
 	add("NowEpoch=" .. tostring(math.floor(getNowEpochSeconds())) .. " | Hydra=" .. tostring(STATE.HydraStatusText))
@@ -2450,7 +2450,9 @@ local function stepMain(dt)
 	-- Refresh status HUD every ~0.20s
 	if STATE.Ui.StatusLabel and STATE.Ui.StatusLabel.Parent and (now - (STATE.Ui.LastStatusAt or 0)) >= 0.20 then
 		STATE.Ui.LastStatusAt = now
-		local seaTag = (game.PlaceId == CONFIG.Sea2PlaceId) and "SEA 2" or ("Place:" .. tostring(game.PlaceId))
+		local seaBase = (game.PlaceId == CONFIG.Sea2PlaceId) and "SEA 2" or ("P:" .. tostring(game.PlaceId))
+		local qTag = STATE.HasQueueFn and (STATE.QueuedTeleport and "QOT:OK" or "QOT:RDY") or "NO-QOT"
+		local seaTag = seaBase .. "|" .. qTag
 		STATE.Ui.StatusLabel.Text = string.format(
 			_vn("%s~0ATr~E1~BA~A1ng th~C3~A1i: %s~0AQu~C3~A9t SV: %d | ~C4~90~C3~BAng gi~E1~BB~9D: %d | R~C6~B0~C6~A1ng: %d | Hop: %d (%s)"),
 			STATE.HydraStatusText,
@@ -3004,7 +3006,7 @@ local function buildUI()
 	titleLbl.Size = UDim2.new(1, -68, 1, 0)
 	titleLbl.Position = UDim2.fromOffset(10, 0)
 	titleLbl.BackgroundTransparency = 1
-	titleLbl.Text = "ZxT HOP v2.4 (AUTO RE-RUN)"
+	titleLbl.Text = "ZxT HOP v2.5 (AUTO RE-RUN)"
 	titleLbl.Font = Enum.Font.GothamBold
 	titleLbl.TextSize = 11
 	titleLbl.TextColor3 = Color3.fromRGB(255, 225, 115)
@@ -3282,19 +3284,17 @@ table.insert(STATE.Connections, LocalPlayer.OnTeleport:Connect(function(teleport
 	if STATE.Stopped or not STATE.Enabled then
 		return
 	end
-	if teleportState == Enum.TeleportState.Started or teleportState == Enum.TeleportState.InProgress then
+	if teleportState == Enum.TeleportState.Started then
 		savePersistentState()
-		queueReloadOnTeleport(true)
+		queueReloadOnTeleport(false)
 	end
 end))
 
--- Never clear Roblox Full Server dialog & never pause: keep firing Join & re-arm queue_on_teleport if consumed!
+-- Never clear Roblox Full Server dialog & never pause; do NOT spam queue_on_teleport on failed joins (prevents Delta queue overflow!)
 table.insert(STATE.Connections, TeleportService.TeleportInitFailed:Connect(function(player, teleportResult, errMsg)
 	if player ~= LocalPlayer or STATE.Stopped or not STATE.Enabled then
 		return
 	end
-	STATE.QueuedTeleport = false
-	queueReloadOnTeleport(true)
 	STATE.LastJoinPulseAt = -10
 	STATE.Status = string.format(_vn("B~C3~A1o %s -> V~E1~BA~ABn x~E1~BA~A3 Join ti~E1~BA~BFp..."), tostring(teleportResult and teleportResult.Name or "Full"))
 end))
