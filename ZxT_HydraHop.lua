@@ -1,5 +1,5 @@
--- Zaibeocuto x Traianimeirl | Standalone Hydra Hop + Auto Fight + Auto Loot Sea 2 v2.7
--- Hydra Only (<24h Strict 5 Milestones: 04:20-04:23 | 08:45-08:50 | 13:15-13:20 | 17:45-17:50 | 22:25-22:30) | No Sea King | No >1 Day Servers | Repo Hiphop
+-- Zaibeocuto x Traianimeirl | Standalone Hydra Hop + Auto Fight + Auto Loot Sea 2 v2.8
+-- Restore Real Sea Timer Display | Hold Server When Sea Boss Spawns In <=10m Until Boss Dies & Chest Looted | Hydra Only (<24h) | Repo Hiphop
 local function _vn(s)
 	return (string.gsub(s, "~(%x%x)", function(h)
 		return string.char(tonumber(h, 16))
@@ -60,8 +60,8 @@ local CONFIG = {
 	BossHoverHeight = 48,                        -- Safe hover height above boss
 	BossMinWaterClearance = 52,                  -- Strict clearance above sea surface for Devil Fruit users
 	BossHitboxSize = 44,                         -- Hitbox expansion size on Hydra / Sea King
-	BossSoonThresholdSec = 5 * 60,               -- Stop hopping ONLY when REAL in-game timer <= 5 minutes (300s)
-	BossSoonMaxWaitSec = 390,                    -- Safety max wait (6m30s) if boss countdown ends without Hydra spawning
+	BossSoonThresholdSec = 10 * 60,              -- Stop hopping when REAL in-game Sea timer <= 10 minutes (600s)
+	BossSoonMaxWaitSec = 12 * 60,                -- Safety max wait (12m) for boss spawn + fight if timer hits 0
 	Sea2PlaceId = 6381829480,
 	ReloadUrl = (type(env.ZxT_HydraHopUrl) == "string" and env.ZxT_HydraHopUrl ~= "")
 		and env.ZxT_HydraHopUrl
@@ -785,17 +785,24 @@ local function scanHydraLiveStatus()
 		end
 	end
 
+	local soonSec = nil
+	if not foundLive and type(seaSec) == "number" and seaSec >= 1 and seaSec <= CONFIG.BossSoonThresholdSec then
+		soonSec = seaSec
+	end
+
 	STATE.HydraLive = foundLive
 	STATE.LiveBossModel = foundModel
 	STATE.LiveBossRoot = foundRoot
 	STATE.LiveBossName = (foundName ~= "" and foundName) or "Hydra"
-	STATE.BossSpawningSoon = false
-	STATE.BossSoonSec = nil
+	STATE.BossSpawningSoon = (not foundLive) and (soonSec ~= nil)
+	STATE.BossSoonSec = soonSec
 	STATE.HydraHpText = hpSummary
 	if foundLive then
-		STATE.HydraStatusText = "Hydra: LIVE!" .. hpSummary
+		STATE.HydraStatusText = "Hydra: LIVE!" .. hpSummary .. " | Sea: " .. STATE.SeaTimerText
+	elseif soonSec ~= nil then
+		STATE.HydraStatusText = "Hydra: " .. _vn("CH~C6~AFA C~C3~93") .. " | Sea: " .. STATE.SeaTimerText .. " (" .. _vn("CH~E1~BB~9C <=10p") .. ")"
 	else
-		STATE.HydraStatusText = "Hydra: " .. _vn("CH~C6~AFA C~C3~93")
+		STATE.HydraStatusText = "Hydra: " .. _vn("CH~C6~AFA C~C3~93") .. " | Sea: " .. STATE.SeaTimerText
 	end
 	return foundLive
 end
@@ -2277,7 +2284,7 @@ local function dumpSimpleValue(val, depth)
 end
 
 local function copyBrowserProbeLog()
-	local out = { "=== ZxT HYDRA HOP v2.7 REMOTE PROBE ===" }
+	local out = { "=== ZxT HYDRA HOP v2.8 REMOTE PROBE ===" }
 	local function add(s) table.insert(out, tostring(s)) end
 	add("PlaceId=" .. tostring(game.PlaceId) .. " | JobId=" .. tostring(game.JobId))
 	add("NowEpoch=" .. tostring(math.floor(getNowEpochSeconds())) .. " | Hydra=" .. tostring(STATE.HydraStatusText))
@@ -2363,7 +2370,7 @@ local function startCycle()
 	elseif STATE.BossSpawningSoon and STATE.HoldOnHydraLive then
 		STATE.BossSoonSince = os.clock()
 		STATE.Phase = "WAIT_HYDRA_SOON"
-		STATE.Status = _vn("Boss c~C3~B2n <=5p s~E1~BA~AFp ra! D~E1~BB~ABng Hop ch~E1~BB~9D Boss & nh~E1~BA~B7t r~C6~B0~C6~A1ng...")
+		STATE.Status = _vn("Boss c~C3~B2n <=10p s~E1~BA~AFp ra! D~E1~BB~ABng Hop ch~E1~BB~9D Boss & nh~E1~BA~B7t r~C6~B0~C6~A1ng...")
 	else
 		STATE.Status = _vn("V~E1~BB~ABa v~C3~A0o SV -> Soi nhanh r~C6~B0~C6~A1ng Hydra (3.5s)...")
 	end
@@ -2570,9 +2577,9 @@ local function stepMain(dt)
 		return
 	end
 
-	-- PHASE 1A: STAY IN SERVER WHEN BOSS SPAWNS IN <= 5 MINUTES (UNTIL BOSS SPAWNS, DIES & CHEST REWARD RECEIVED!)
+	-- PHASE 1A: STAY IN SERVER WHEN REAL SEA TIMER <= 10 MINUTES (UNTIL BOSS SPAWNS, DIES & CHEST IS LOOTED!)
 	if STATE.Phase == "WAIT_HYDRA_SOON" then
-		if STATE.AutoLootChest and (now - STATE.LastChestScanAt) >= 0.30 then
+		if STATE.AutoLootChest and (now - STATE.LastChestScanAt) >= 0.25 then
 			STATE.LastChestScanAt = now
 			local cCf, cLbl, cPart, cYOff = findHydraLiveChest(char, root.Position)
 			if cCf and cPart then
@@ -2599,17 +2606,28 @@ local function stepMain(dt)
 			STATE.BossSoonSince = now
 		end
 		local waitedSoon = now - STATE.BossSoonSince
+
+		-- If Sea timer jumped back up above 11m (boss cycle finished/reset), switch to short POST_HYDRA_WAIT to catch any chest then hop!
+		if waitedSoon >= 5.0 and type(STATE.SeaTimerSec) == "number" and STATE.SeaTimerSec > (CONFIG.BossSoonThresholdSec + 60) then
+			STATE.BossSoonSince = 0
+			STATE.Phase = "POST_HYDRA_WAIT"
+			STATE.PostHydraSince = now
+			STATE.LastChestScanAt = -10
+			STATE.Status = _vn("Boss v~E1~BB~ABa qua ~C4~91~E1~BB~A3t! Canh nhanh r~C6~B0~C6~A1ng r~E1~BB~93i hop ti~E1~BA~BFp...")
+			return
+		end
+
 		if waitedSoon < CONFIG.BossSoonMaxWaitSec then
 			local rem = STATE.BossSoonSec
 			if type(rem) == "number" and rem > 0 then
 				STATE.Status = string.format(_vn("Boss s~E1~BA~AFp ra (%02d:%02d) - D~E1~BB~ABng Hop ch~E1~BB~9D Boss & r~C6~B0~C6~A1ng..."), math.floor(rem / 60), rem % 60)
 			else
-				STATE.Status = string.format(_vn("~C4~90ang ch~E1~BB~9D Boss xu~E1~BA~A5t hi~E1~BB~87n (%.0fs) - D~E1~BB~ABng Hop..."), math.max(0, CONFIG.BossSoonMaxWaitSec - waitedSoon))
+				STATE.Status = string.format(_vn("Boss ~C4~91ang ra / ~C4~91~C3~A1nh (Sea: %s) - Ch~E1~BB~9D r~C6~B0~C6~A1ng xu~E1~BA~A5t hi~E1~BB~87n..."), tostring(STATE.SeaTimerText))
 			end
 			return
 		end
 
-		-- Safety release if countdown finished and Hydra did not spawn after 6m30s
+		-- Safety release if countdown finished and no boss/chest appeared after 12m
 		STATE.BossSoonSince = 0
 		STATE.Phase = "HOP_SCAN"
 		STATE.LastRemoteFetchAt = -10
@@ -2712,7 +2730,7 @@ local function stepMain(dt)
 		if STATE.BossSpawningSoon and STATE.HoldOnHydraLive then
 			STATE.BossSoonSince = now
 			STATE.Phase = "WAIT_HYDRA_SOON"
-			STATE.Status = _vn("Boss c~C3~B2n <=5p s~E1~BA~AFp ra! D~E1~BB~ABng Hop ch~E1~BB~9D Boss & nh~E1~BA~B7t r~C6~B0~C6~A1ng...")
+			STATE.Status = _vn("Boss c~C3~B2n <=10p s~E1~BA~AFp ra! D~E1~BB~ABng Hop ch~E1~BB~9D Boss & nh~E1~BA~B7t r~C6~B0~C6~A1ng...")
 			return
 		end
 
@@ -2744,7 +2762,7 @@ local function stepMain(dt)
 			if STATE.BossSpawningSoon and STATE.HoldOnHydraLive then
 				STATE.BossSoonSince = now
 				STATE.Phase = "WAIT_HYDRA_SOON"
-				STATE.Status = _vn("Ph~C3~A1t hi~E1~BB~87n Boss <=5p s~E1~BA~AFp ra! D~E1~BB~ABng Hop ch~E1~BB~9D Boss & r~C6~B0~C6~A1ng...")
+				STATE.Status = _vn("Ph~C3~A1t hi~E1~BB~87n Boss <=10p s~E1~BA~AFp ra! D~E1~BB~ABng Hop ch~E1~BB~9D Boss & r~C6~B0~C6~A1ng...")
 				return
 			end
 
@@ -2968,7 +2986,7 @@ local function buildUI()
 	titleLbl.Size = UDim2.new(1, -68, 1, 0)
 	titleLbl.Position = UDim2.fromOffset(10, 0)
 	titleLbl.BackgroundTransparency = 1
-	titleLbl.Text = "ZxT HYDRA HOP v2.7 (<24H)"
+	titleLbl.Text = "ZxT HYDRA HOP v2.8 (SEA <=10P)"
 	titleLbl.Font = Enum.Font.GothamBold
 	titleLbl.TextSize = 11
 	titleLbl.TextColor3 = Color3.fromRGB(255, 225, 115)
@@ -3061,10 +3079,10 @@ local function buildUI()
 		end
 		if STATE.HoldOnHydraLive then
 			holdLiveBtn.BackgroundColor3 = Color3.fromRGB(180, 118, 28)
-			holdLiveBtn.Text = _vn("Hydra LIVE: GI~E1~BB~AE SV ~C4~90~E1~BA~BEN KHI NH~E1~BA~ACN QU~C3~80 (ON)")
+			holdLiveBtn.Text = _vn("Boss LIVE / Sea <=10p: GI~E1~BB~AE SV CH~E1~BB~9C R~C6~AF~C6~A0NG (ON)")
 		else
 			holdLiveBtn.BackgroundColor3 = Color3.fromRGB(42, 48, 64)
-			holdLiveBtn.Text = _vn("Hydra LIVE: V~E1~BA~AAN HOP TI~E1~BA~BEP (OFF)")
+			holdLiveBtn.Text = _vn("Boss LIVE / Sea <=10p: V~E1~BA~AAN HOP TI~E1~BA~BEP (OFF)")
 		end
 		if STATE.AutoLootChest then
 			lootNowBtn.BackgroundColor3 = Color3.fromRGB(30, 135, 165)
