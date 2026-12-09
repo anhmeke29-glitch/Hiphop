@@ -1,5 +1,5 @@
--- Zaibeocuto x Traianimeirl | Standalone Hydra Hop + Auto Fight + Auto Loot Sea 2 v2.8
--- Restore Real Sea Timer Display | Hold Server When Sea Boss Spawns In <=10m Until Boss Dies & Chest Looted | Hydra Only (<24h) | Repo Hiphop
+-- Zaibeocuto x Traianimeirl | Standalone Hydra Hop + Auto Fight + Auto Loot Sea 2 v2.9
+-- Relaxed Hop Timing (7.5s Entry / 1.15s Pulse) + Strict Reward Confirmation (All PlayerStats + Backpack + Despawn + Dip-Touch) + Fix Auto Loot Stall | Repo Hiphop
 local function _vn(s)
 	return (string.gsub(s, "~(%x%x)", function(h)
 		return string.char(tonumber(h, 16))
@@ -71,13 +71,13 @@ local CONFIG = {
 	AutoExecFolder = "autoexec",
 	AutoExecFile = "autoexec/ZxT_HydraHop_AutoRun.lua",
 	VisitedTTL = 900,                         -- Remember already-looted servers for 15 minutes
-	EntryChestCheckSec = 3.5,                 -- Short 3.5s grace period on new server to check for Hydra chest / LIVE Boss
-	PostHydraChestWaitSec = 35.0,             -- After LIVE Hydra dies, wait up to 35s for reward chest to spawn & loot
-	PostLootVerifySec = 1.6,                  -- Brief 1.6s verify after receiving chest reward to ensure no extra chest remains
-	ChestMinHoldSec = 1.15,                   -- Minimum hold while firing Touch/Prompt/Click on chest
-	ChestConfirmWaitSec = 5.5,                -- Hold up to 5.5s on chest until chest despawns or reward stat increases
-	ChestMaxWaitSec = 10.0,                   -- Max total TP + loot attempt per chest
-	JoinPulseSec = 0.55,                      -- Fast join pulse (0.55s avoids TeleportService Flooded; instant retry on TeleportInitFailed)
+	EntryChestCheckSec = 7.5,                 -- Relaxed 7.5s grace period on new server so islands/chests/BoardTemplate finish streaming
+	PostHydraChestWaitSec = 45.0,             -- After LIVE Hydra dies, wait up to 45s for reward chest to spawn & loot
+	PostRewardHopDelaySec = 1.8,              -- Brief 1.8s pause after reward is confirmed before starting hop
+	ChestMinHoldSec = 1.35,                   -- Minimum hold while firing Touch/Prompt/Click on chest
+	ChestConfirmWaitSec = 14.0,               -- Hold up to 14s on chest until reward is ACTUALLY confirmed (stats/backpack/despawn)
+	ChestMaxWaitSec = 18.0,                   -- Max total TP + loot attempt per chest
+	JoinPulseSec = 1.15,                      -- Relaxed 1.15s hop pulse so chests/bosses have time to open and never get skipped
 	RemoteRefreshSec = 2.5,                   -- Auto-invoke GetServerLists:InvokeServer(page) every 2.5s
 	MaxRemotePages = 12,                      -- Scan pages 1..12 (auto-stops early when a page has 0 new servers)
 	PageDelaySec = 0.12,                      -- Tiny delay between page calls so remote is not throttled
@@ -135,6 +135,9 @@ local STATE = {
 	ActiveChestStartedAt = 0,
 	ActiveChestArrivedAt = 0,
 	ActiveChestHoldUntil = 0,
+	ActiveChestHadBoard = false,
+	RewardSignalAt = 0,
+	PostRewardHoldUntil = 0,
 	LastChestTouchAt = 0,
 	LastTpPrepareAt = 0,
 	LootedParts = setmetatable({}, { __mode = "k" }),
@@ -1166,25 +1169,33 @@ local function resolveChestLandingPoint(node)
 end
 
 local function captureRewardSnapshot()
-	local snap = { Beli = 0, Gems = 0, MatLen = 0, MatHash = "" }
+	local snap = { Values = {}, ToolCount = 0 }
 	pcall(function()
 		local ps = LocalPlayer and LocalPlayer:FindFirstChild("PlayerStats")
-		if not ps then
-			return
+		if ps then
+			for _, ch in ipairs(ps:GetChildren()) do
+				if ch:IsA("ValueBase") then
+					local v = ch.Value
+					if type(v) == "number" or type(v) == "string" or type(v) == "boolean" then
+						snap.Values[ch.Name] = v
+					end
+				end
+			end
 		end
-		local beli = ps:FindFirstChild("Belis") or ps:FindFirstChild("Beli") or ps:FindFirstChild("Money")
-		if beli and beli:IsA("ValueBase") then
-			snap.Beli = tonumber(beli.Value) or 0
+		local cnt = 0
+		local bp = LocalPlayer and LocalPlayer:FindFirstChild("Backpack")
+		if bp then
+			cnt = cnt + #bp:GetChildren()
 		end
-		local gems = ps:FindFirstChild("Gem") or ps:FindFirstChild("Gems")
-		if gems and gems:IsA("ValueBase") then
-			snap.Gems = tonumber(gems.Value) or 0
+		local ch = LocalPlayer and LocalPlayer.Character
+		if ch then
+			for _, item in ipairs(ch:GetChildren()) do
+				if item:IsA("Tool") then
+					cnt = cnt + 1
+				end
+			end
 		end
-		local mat = ps:FindFirstChild("Material")
-		if mat and mat:IsA("StringValue") then
-			snap.MatHash = mat.Value
-			snap.MatLen = #mat.Value
-		end
+		snap.ToolCount = cnt
 	end)
 	return snap
 end
@@ -1193,9 +1204,33 @@ local function hasRewardSnapshotChanged(before)
 	if type(before) ~= "table" then
 		return false
 	end
-	local cur = captureRewardSnapshot()
-	if cur.Beli ~= before.Beli or cur.Gems ~= before.Gems or cur.MatHash ~= before.MatHash then
+	if STATE.RewardSignalAt > 0 and STATE.RewardSignalAt >= (STATE.ActiveChestStartedAt or 0) then
 		return true
+	end
+	local cur = captureRewardSnapshot()
+	if cur.ToolCount > (before.ToolCount or 0) then
+		return true
+	end
+	local bVals = before.Values or {}
+	local cVals = cur.Values or {}
+	for k, cv in pairs(cVals) do
+		local bv = bVals[k]
+		if bv ~= nil and bv ~= cv then
+			-- Ignore volatile combat/stamina/HP/position stats so only real reward gains trigger!
+			local kLow = string.lower(k)
+			if not string.find(kLow, "hp", 1, true)
+				and not string.find(kLow, "health", 1, true)
+				and not string.find(kLow, "energy", 1, true)
+				and not string.find(kLow, "stamina", 1, true)
+				and not string.find(kLow, "dodge", 1, true)
+				and not string.find(kLow, "ken", 1, true)
+				and not string.find(kLow, "buso", 1, true)
+				and not string.find(kLow, "cooldown", 1, true)
+				and not string.find(kLow, "time", 1, true)
+			then
+				return true
+			end
+		end
 	end
 	return false
 end
@@ -1230,9 +1265,18 @@ local function touchChestPart(root, part)
 			end
 		end)
 		if owner and owner ~= part then
+			local touched = { [part] = true }
+			local extraCount = 0
 			for _, sub in ipairs(owner:GetDescendants()) do
-				if sub:IsA("TouchTransmitter") and sub.Parent and sub.Parent:IsA("BasePart") and sub.Parent ~= part then
-					local tp = sub.Parent
+				local tp = nil
+				if sub:IsA("TouchTransmitter") and sub.Parent and sub.Parent:IsA("BasePart") then
+					tp = sub.Parent
+				elseif sub:IsA("BasePart") and extraCount < 10 then
+					tp = sub
+				end
+				if tp and not touched[tp] then
+					touched[tp] = true
+					extraCount = extraCount + 1
 					pcall(firetouchinterest, root, tp, 0)
 					task.delay(0.06, function()
 						if root and root.Parent and tp and tp.Parent then
@@ -1300,7 +1344,7 @@ local function findHydraLiveChest(character, refPos)
 			or (character ~= nil and inst:IsDescendantOf(character))
 	end
 
-	local function isPartOrModelLooted(part)
+	local function isPartOrModelLooted(part, ignoreRadius)
 		if STATE.LootedParts[part] then
 			return true
 		end
@@ -1311,20 +1355,22 @@ local function findHydraLiveChest(character, refPos)
 			end
 			cur = cur.Parent
 		end
-		local pos = part.Position
-		for _, lPos in ipairs(STATE.LootedPositions) do
-			if (pos - lPos).Magnitude <= 45 then
-				return true
+		if not ignoreRadius then
+			local pos = part.Position
+			for _, lPos in ipairs(STATE.LootedPositions) do
+				if (pos - lPos).Magnitude <= 45 then
+					return true
+				end
 			end
 		end
 		return false
 	end
 
-	local function considerChest(part, label, baseScore, yOff)
+	local function considerChest(part, label, baseScore, yOff, ignoreRadius)
 		if not part or not part.Parent or not part:IsA("BasePart") then
 			return
 		end
-		if isPartOrModelLooted(part) then
+		if isPartOrModelLooted(part, ignoreRadius) then
 			return
 		end
 		if isIgnoredBranch(part) then
@@ -1370,7 +1416,7 @@ local function findHydraLiveChest(character, refPos)
 				local landPart, yOff = resolveChestLandingPoint(ad)
 				if landPart then
 					local tag = (ad.Parent and ad.Parent ~= workspace) and ad.Parent.Name or "Hydra"
-					considerChest(landPart, "REWARDS " .. ad.Name .. " (" .. tag .. ")", 540, yOff)
+					considerChest(landPart, "REWARDS " .. ad.Name .. " (" .. tag .. ")", 540, yOff, true)
 				end
 			end
 		end
@@ -2284,7 +2330,7 @@ local function dumpSimpleValue(val, depth)
 end
 
 local function copyBrowserProbeLog()
-	local out = { "=== ZxT HYDRA HOP v2.8 REMOTE PROBE ===" }
+	local out = { "=== ZxT HYDRA HOP v2.9 REMOTE PROBE ===" }
 	local function add(s) table.insert(out, tostring(s)) end
 	add("PlaceId=" .. tostring(game.PlaceId) .. " | JobId=" .. tostring(game.JobId))
 	add("NowEpoch=" .. tostring(math.floor(getNowEpochSeconds())) .. " | Hydra=" .. tostring(STATE.HydraStatusText))
@@ -2352,7 +2398,12 @@ local function startCycle()
 	STATE.SawHydraLiveThisServer = false
 	STATE.RewardConfirmedThisServer = false
 	STATE.ServerDoneLooting = false
+	STATE.RewardSignalAt = 0
+	STATE.PostRewardHoldUntil = 0
 	STATE.PreLootSnapshot = nil
+	table.clear(STATE.LootedParts)
+	table.clear(STATE.LootedModels)
+	table.clear(STATE.LootedPositions)
 	STATE.LastChestScanAt = -10
 	STATE.LastHydraScanAt = -10
 	STATE.LastRemoteFetchAt = -10
@@ -2372,7 +2423,7 @@ local function startCycle()
 		STATE.Phase = "WAIT_HYDRA_SOON"
 		STATE.Status = _vn("Boss c~C3~B2n <=10p s~E1~BA~AFp ra! D~E1~BB~ABng Hop ch~E1~BB~9D Boss & nh~E1~BA~B7t r~C6~B0~C6~A1ng...")
 	else
-		STATE.Status = _vn("V~E1~BB~ABa v~C3~A0o SV -> Soi nhanh r~C6~B0~C6~A1ng Hydra (3.5s)...")
+		STATE.Status = _vn("V~E1~BB~ABa v~C3~A0o SV -> Soi r~C6~B0~C6~A1ng Hydra (7.5s)...")
 	end
 	savePersistentState()
 	queueReloadOnTeleport(true)
@@ -2459,14 +2510,16 @@ local function stepMain(dt)
 		STATE.ActiveChestStartedAt = now
 		STATE.ActiveChestArrivedAt = 0
 		STATE.ActiveChestHoldUntil = 0
+		STATE.ActiveChestHadBoard = isBoardTemplateStillPointingAt(cPart)
 		STATE.LastChestTouchAt = 0
+		STATE.RewardSignalAt = 0
 		STATE.PreLootSnapshot = captureRewardSnapshot()
 		STATE.Phase = "LOOTING"
 		instantToCFrame(root, cCf)
 		STATE.Status = _vn("Th~E1~BA~A5y r~C6~B0~C6~A1ng Hydra -> ") .. STATE.ActiveChestLabel
 	end
 
-	-- PHASE 1: LOOTING AN ACTIVE HYDRA CHEST UNTIL REWARD IS RECEIVED (Depth King Exact TP + Confirm Reward)
+	-- PHASE 1: LOOTING AN ACTIVE HYDRA CHEST UNTIL REWARD IS ACTUALLY CONFIRMED (Never leave early!)
 	if STATE.Phase == "LOOTING" then
 		local part = STATE.ActiveChestPart
 		local chestGone = (not part or not part.Parent)
@@ -2474,13 +2527,22 @@ local function stepMain(dt)
 		local elapsedTotal = now - STATE.ActiveChestStartedAt
 
 		if chestGone or elapsedTotal >= CONFIG.ChestMaxWaitSec then
-			markChestLooted(part)
-			STATE.LootedThisServer = STATE.LootedThisServer + 1
-			STATE.TotalLooted = STATE.TotalLooted + 1
-			STATE.RewardConfirmedThisServer = true
-			STATE.ServerDoneLooting = true
-			STATE.SawHydraLiveThisServer = false
-			savePersistentState()
+			local confirmed = chestGone or rewardChanged
+			if confirmed then
+				markChestLooted(part)
+				STATE.LootedThisServer = STATE.LootedThisServer + 1
+				STATE.TotalLooted = STATE.TotalLooted + 1
+				STATE.RewardConfirmedThisServer = true
+				STATE.ServerDoneLooting = true
+				STATE.SawHydraLiveThisServer = false
+				STATE.PostRewardHoldUntil = now + (CONFIG.PostRewardHopDelaySec or 1.8)
+				savePersistentState()
+			else
+				-- Timed out without confirmed reward: only skip this specific Part so other chests still get checked!
+				if part then
+					STATE.LootedParts[part] = true
+				end
+			end
 			STATE.ActiveChestPart = nil
 			STATE.ActiveChestCf = nil
 			STATE.ActiveChestArrivedAt = 0
@@ -2489,22 +2551,43 @@ local function stepMain(dt)
 				instantToCFrame(root, CFrame.new(root.Position.X, 45, root.Position.Z))
 			end
 			if STATE.Enabled then
-				STATE.Phase = "HOP_SCAN"
-				STATE.LastRemoteFetchAt = -10
-				STATE.LastBrowserScanAt = -10
-				STATE.Status = _vn("~C4~90~C3~A3 nh~E1~BA~ADn qu~C3~A0 r~C6~B0~C6~A1ng Hydra! Chuy~E1~BB~83n th~E1~BA~B3ng sang Hop SV ti~E1~BA~BFp...")
+				if confirmed then
+					STATE.Phase = "HOP_SCAN"
+					STATE.LastRemoteFetchAt = -10
+					STATE.LastBrowserScanAt = -10
+					STATE.Status = _vn("~C4~90~C3~A3 x~C3~A1c nh~E1~BA~ADn nh~E1~BA~ADn qu~C3~A0 r~C6~B0~C6~A1ng! Chu~E1~BA~A9n b~E1~BB~8B hop SV ti~E1~BA~BFp...")
+				else
+					STATE.Phase = "LOOT_CHECK"
+					STATE.LootCheckSince = now - math.max(0, CONFIG.EntryChestCheckSec - 2.5)
+					STATE.LastChestScanAt = -10
+					STATE.Status = _vn("R~C6~B0~C6~A1ng n~C3~A0y ch~C6~B0a r~C6~A1i qu~C3~A0 -> Qu~C3~A9t l~E1~BA~A1i r~C6~B0~C6~A1ng kh~C3~A1c...")
+				end
 			else
 				STATE.Phase = "IDLE"
-				STATE.Status = _vn("~C4~90~C3~A3 Auto nh~E1~BA~B7t xong r~C6~B0~C6~A1ng Hydra! (~C4~90ang canh r~C6~B0~C6~A1ng m~E1~BB~9Bi...)")
+				STATE.Status = confirmed and _vn("~C4~90~C3~A3 Auto nh~E1~BA~B7t xong r~C6~B0~C6~A1ng Hydra! (~C4~90ang canh r~C6~B0~C6~A1ng m~E1~BB~9Bi...)") or _vn("Ch~C6~B0a th~E1~BA~A5y qu~C3~A0 r~C6~A1i t~E1~BB~AB r~C6~B0~C6~A1ng n~C3~A0y -> Ti~E1~BA~BFp t~E1~BB~A5c canh...")
 			end
 			return
 		end
 
-		local yOff = tonumber(STATE.ActiveChestYOff) or 3.0
+		local baseYOff = tonumber(STATE.ActiveChestYOff) or 3.0
+		local heldSec = (STATE.ActiveChestArrivedAt > 0) and (now - STATE.ActiveChestArrivedAt) or 0
+		-- If holding >= 1.5s without reward yet, dip slightly into chest hitbox so Touched triggers 100%
+		local yOff = baseYOff
+		if heldSec >= 1.5 then
+			local stepIdx = math.floor((heldSec - 1.5) / 0.8) % 3
+			if stepIdx == 0 then
+				yOff = 1.2
+			elseif stepIdx == 1 then
+				yOff = 0.3
+			else
+				yOff = 2.4
+			end
+		end
+
 		local targetCf = CFrame.new(part.Position + Vector3.new(0, yOff, 0))
 		local dist = (targetCf.Position - root.Position).Magnitude
 
-		if dist > 4.0 then
+		if dist > 4.5 then
 			instantToCFrame(root, targetCf)
 			STATE.Status = _vn("Tele t~E1~BB~9Bi r~C6~B0~C6~A1ng Hydra: ") .. tostring(STATE.ActiveChestLabel)
 			return
@@ -2516,24 +2599,36 @@ local function stepMain(dt)
 
 		if STATE.ActiveChestArrivedAt == 0 then
 			STATE.ActiveChestArrivedAt = now
+			if isBoardTemplateStillPointingAt(part) then
+				STATE.ActiveChestHadBoard = true
+			end
 		end
-		if (now - STATE.LastChestTouchAt) >= 0.15 then
+		if (now - STATE.LastChestTouchAt) >= 0.16 then
 			STATE.LastChestTouchAt = now
 			touchChestPart(root, part)
 		end
 
-		local heldSec = now - STATE.ActiveChestArrivedAt
+		heldSec = now - STATE.ActiveChestArrivedAt
 		local boardStillActive = isBoardTemplateStillPointingAt(part)
-		local rewardReady = (heldSec >= CONFIG.ChestMinHoldSec) and (rewardChanged or (not boardStillActive and heldSec >= 1.8) or heldSec >= CONFIG.ChestConfirmWaitSec)
+		-- STRICT confirmation: ONLY confirm if PlayerStats/Backpack/Toast changed, OR BoardTemplate was active and disappeared!
+		local boardClaimed = STATE.ActiveChestHadBoard and (not boardStillActive) and (heldSec >= 2.0)
+		local rewardConfirmed = (heldSec >= CONFIG.ChestMinHoldSec) and (rewardChanged or boardClaimed)
+		local timedOut = (heldSec >= CONFIG.ChestConfirmWaitSec)
 
-		if rewardReady then
-			markChestLooted(part)
-			STATE.LootedThisServer = STATE.LootedThisServer + 1
-			STATE.TotalLooted = STATE.TotalLooted + 1
-			STATE.RewardConfirmedThisServer = true
-			STATE.ServerDoneLooting = true
-			STATE.SawHydraLiveThisServer = false
-			savePersistentState()
+		if rewardConfirmed or timedOut then
+			if rewardConfirmed then
+				markChestLooted(part)
+				STATE.LootedThisServer = STATE.LootedThisServer + 1
+				STATE.TotalLooted = STATE.TotalLooted + 1
+				STATE.RewardConfirmedThisServer = true
+				STATE.ServerDoneLooting = true
+				STATE.SawHydraLiveThisServer = false
+				STATE.PostRewardHoldUntil = now + (CONFIG.PostRewardHopDelaySec or 1.8)
+				savePersistentState()
+			else
+				-- Timed out after 14s with no reward change: skip only this Part (do NOT lock out other chests!)
+				STATE.LootedParts[part] = true
+			end
 			STATE.ActiveChestPart = nil
 			STATE.ActiveChestCf = nil
 			STATE.ActiveChestArrivedAt = 0
@@ -2542,18 +2637,25 @@ local function stepMain(dt)
 				instantToCFrame(root, CFrame.new(root.Position.X, 45, root.Position.Z))
 			end
 			if STATE.Enabled then
-				STATE.Phase = "HOP_SCAN"
-				STATE.LastRemoteFetchAt = -10
-				STATE.LastBrowserScanAt = -10
-				STATE.Status = _vn("~C4~90~C3~A3 nh~E1~BA~ADn qu~C3~A0 r~C6~B0~C6~A1ng Hydra! B~E1~BB~8F r~C6~B0~C6~A1ng c~C5~A9 -> Hop SV ti~E1~BA~BFp...")
+				if rewardConfirmed then
+					STATE.Phase = "HOP_SCAN"
+					STATE.LastRemoteFetchAt = -10
+					STATE.LastBrowserScanAt = -10
+					STATE.Status = _vn("~C4~90~C3~A3 nh~E1~BA~ADn qu~C3~A0 r~C6~B0~C6~A1ng Hydra! Ngh~E1~BB~89 1.8s r~E1~BB~93i Hop SV ti~E1~BA~BFp...")
+				else
+					STATE.Phase = "LOOT_CHECK"
+					STATE.LootCheckSince = now - math.max(0, CONFIG.EntryChestCheckSec - 2.5)
+					STATE.LastChestScanAt = -10
+					STATE.Status = _vn("Ch~C6~B0a th~E1~BA~A5y qu~C3~A0 sau 14s -> Ki~E1~BB~83m tra r~C6~B0~C6~A1ng kh~C3~A1c...")
+				end
 			else
 				STATE.Phase = "IDLE"
-				STATE.Status = _vn("~C4~90~C3~A3 Auto nh~E1~BA~B7t & nh~E1~BA~ADn qu~C3~A0 r~C6~B0~C6~A1ng Hydra! (Auto Hop: OFF)")
+				STATE.Status = rewardConfirmed and _vn("~C4~90~C3~A3 Auto nh~E1~BA~B7t & nh~E1~BA~ADn qu~C3~A0 r~C6~B0~C6~A1ng Hydra! (Auto Hop: OFF)") or _vn("Ch~C6~B0a nh~E1~BA~ADn ~C4~91~C6~B0~E1~BB~A3c qu~C3~A0 -> Canh r~C6~B0~C6~A1ng ti~E1~BA~BFp...")
 			end
 			return
 		end
 
-		STATE.Status = string.format(_vn("~C4~90ang m~E1~BB~9F & ch~E1~BB~9D nh~E1~BA~ADn qu~C3~A0: %s (%.1fs)"), tostring(STATE.ActiveChestLabel), heldSec)
+		STATE.Status = string.format(_vn("~C4~90ang m~E1~BB~9F & ch~E1~BB~9D x~C3~A1c nh~E1~BA~ADn qu~C3~A0: %s (%.1fs/%.0fs)"), tostring(STATE.ActiveChestLabel), heldSec, CONFIG.ChestConfirmWaitSec)
 		return
 	end
 
@@ -2766,7 +2868,7 @@ local function stepMain(dt)
 				return
 			end
 
-			if STATE.AutoLootChest and (now - STATE.LastChestScanAt) >= 0.75 then
+			if STATE.AutoLootChest and (now - STATE.LastChestScanAt) >= 0.40 then
 				STATE.LastChestScanAt = now
 				local cCf, cLbl, cPart, cYOff = findHydraLiveChest(char, root.Position)
 				if cCf and cPart then
@@ -2774,6 +2876,11 @@ local function stepMain(dt)
 					return
 				end
 			end
+		end
+
+		if now < (STATE.PostRewardHoldUntil or 0) then
+			STATE.Status = string.format(_vn("~C4~90~C3~A3 nh~E1~BA~ADn qu~C3~A0! Ch~E1~BB~9D ~E1~BB~95n ~C4~91~E1~BB~8Bnh r~E1~BB~93i Hop (%.1fs)..."), math.max(0, STATE.PostRewardHoldUntil - now))
+			return
 		end
 
 		local hasRemote = (getServerListsRemote() ~= nil)
@@ -2986,7 +3093,7 @@ local function buildUI()
 	titleLbl.Size = UDim2.new(1, -68, 1, 0)
 	titleLbl.Position = UDim2.fromOffset(10, 0)
 	titleLbl.BackgroundTransparency = 1
-	titleLbl.Text = "ZxT HYDRA HOP v2.8 (SEA <=10P)"
+	titleLbl.Text = "ZxT HYDRA HOP v2.9 (CHAC QUA)"
 	titleLbl.Font = Enum.Font.GothamBold
 	titleLbl.TextSize = 11
 	titleLbl.TextColor3 = Color3.fromRGB(255, 225, 115)
@@ -3253,6 +3360,44 @@ table.insert(STATE.Connections, TeleportService.TeleportInitFailed:Connect(funct
 	STATE.LastJoinPulseAt = -10
 	STATE.Status = string.format(_vn("B~C3~A1o %s -> V~E1~BA~ABn x~E1~BA~A3 Join ti~E1~BA~BFp..."), tostring(teleportResult and teleportResult.Name or "Full"))
 end))
+
+-- Instant reward confirmation watchers (Backpack item added + reward notification text)
+local function bindBackpackWatcher()
+	local bp = LocalPlayer and LocalPlayer:FindFirstChild("Backpack")
+	if bp then
+		table.insert(STATE.Connections, bp.ChildAdded:Connect(function()
+			if STATE.Phase == "LOOTING" then
+				STATE.RewardSignalAt = os.clock()
+			end
+		end))
+	end
+end
+bindBackpackWatcher()
+table.insert(STATE.Connections, LocalPlayer.CharacterAdded:Connect(function()
+	task.delay(0.5, bindBackpackWatcher)
+end))
+
+local pGuiWatch = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
+if pGuiWatch then
+	table.insert(STATE.Connections, pGuiWatch.DescendantAdded:Connect(function(desc)
+		if STATE.Phase ~= "LOOTING" then
+			return
+		end
+		if desc:IsA("TextLabel") then
+			task.defer(function()
+				if not desc or not desc.Parent or STATE.Phase ~= "LOOTING" then return end
+				local low = string.lower(stripRichTags(desc.Text))
+				if string.find(low, "obtained", 1, true)
+					or string.find(low, "earned", 1, true)
+					or string.find(low, "you got", 1, true)
+					or string.find(low, "received", 1, true)
+				then
+					STATE.RewardSignalAt = os.clock()
+				end
+			end)
+		end
+	end))
+end
 
 table.insert(STATE.Connections, RunService.Heartbeat:Connect(function(dt)
 	stepMain(dt)
