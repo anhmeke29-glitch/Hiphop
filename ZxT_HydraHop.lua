@@ -1,5 +1,5 @@
--- Zaibeocuto x Traianimeirl | Standalone Hydra Hop + Auto Fight + Auto Loot Sea 2 v2.9
--- Relaxed Hop Timing (7.5s Entry / 1.15s Pulse) + Strict Reward Confirmation (All PlayerStats + Backpack + Despawn + Dip-Touch) + Fix Auto Loot Stall | Repo Hiphop
+-- Zaibeocuto x Traianimeirl | Standalone Hydra Hop + Auto Fight + Auto Loot Sea 2 v3.0
+-- STRICT EXP/GEM Increase Gate: NEVER Hop While Chest Exists Until EXP or Gem Actually Increases | Repo Hiphop
 local function _vn(s)
 	return (string.gsub(s, "~(%x%x)", function(h)
 		return string.char(tonumber(h, 16))
@@ -74,9 +74,9 @@ local CONFIG = {
 	EntryChestCheckSec = 7.5,                 -- Relaxed 7.5s grace period on new server so islands/chests/BoardTemplate finish streaming
 	PostHydraChestWaitSec = 45.0,             -- After LIVE Hydra dies, wait up to 45s for reward chest to spawn & loot
 	PostRewardHopDelaySec = 1.8,              -- Brief 1.8s pause after reward is confirmed before starting hop
-	ChestMinHoldSec = 1.35,                   -- Minimum hold while firing Touch/Prompt/Click on chest
-	ChestConfirmWaitSec = 14.0,               -- Hold up to 14s on chest until reward is ACTUALLY confirmed (stats/backpack/despawn)
-	ChestMaxWaitSec = 18.0,                   -- Max total TP + loot attempt per chest
+	ChestMinHoldSec = 0.85,                   -- Brief settle hold once EXP/Gem gain is detected
+	ChestConfirmWaitSec = 45.0,               -- Stay on live chest up to 45s until EXP or Gem strictly INCREASES
+	ChestMaxWaitSec = 50.0,                   -- Absolute safety ceiling if chest is bugged/unlootable
 	JoinPulseSec = 1.15,                      -- Relaxed 1.15s hop pulse so chests/bosses have time to open and never get skipped
 	RemoteRefreshSec = 2.5,                   -- Auto-invoke GetServerLists:InvokeServer(page) every 2.5s
 	MaxRemotePages = 12,                      -- Scan pages 1..12 (auto-stops early when a page has 0 new servers)
@@ -1169,70 +1169,61 @@ local function resolveChestLandingPoint(node)
 end
 
 local function captureRewardSnapshot()
-	local snap = { Values = {}, ToolCount = 0 }
+	local snap = { Gems = {}, Exps = {}, Levels = {} }
 	pcall(function()
-		local ps = LocalPlayer and LocalPlayer:FindFirstChild("PlayerStats")
-		if ps then
-			for _, ch in ipairs(ps:GetChildren()) do
+		local function scanContainer(container, prefix)
+			if not container then return end
+			for _, ch in ipairs(container:GetChildren()) do
 				if ch:IsA("ValueBase") then
-					local v = ch.Value
-					if type(v) == "number" or type(v) == "string" or type(v) == "boolean" then
-						snap.Values[ch.Name] = v
+					local num = tonumber(ch.Value)
+					if num then
+						local low = string.lower(ch.Name)
+						local key = prefix .. ch.Name
+						if string.find(low, "gem", 1, true) then
+							snap.Gems[key] = num
+						elseif string.find(low, "exp", 1, true) then
+							snap.Exps[key] = num
+						elseif low == "lvl" or low == "lv" or string.find(low, "level", 1, true) then
+							snap.Levels[key] = num
+						end
 					end
 				end
 			end
 		end
-		local cnt = 0
-		local bp = LocalPlayer and LocalPlayer:FindFirstChild("Backpack")
-		if bp then
-			cnt = cnt + #bp:GetChildren()
-		end
-		local ch = LocalPlayer and LocalPlayer.Character
-		if ch then
-			for _, item in ipairs(ch:GetChildren()) do
-				if item:IsA("Tool") then
-					cnt = cnt + 1
-				end
-			end
-		end
-		snap.ToolCount = cnt
+		scanContainer(LocalPlayer and LocalPlayer:FindFirstChild("PlayerStats"), "PS:")
+		scanContainer(LocalPlayer and LocalPlayer:FindFirstChild("leaderstats"), "LS:")
 	end)
 	return snap
 end
 
+-- STRICT check: returns (true, reasonText) ONLY when Gem, EXP, or Level strictly INCREASES (or explicit Gem/EXP reward toast appears)!
 local function hasRewardSnapshotChanged(before)
 	if type(before) ~= "table" then
-		return false
-	end
-	if STATE.RewardSignalAt > 0 and STATE.RewardSignalAt >= (STATE.ActiveChestStartedAt or 0) then
-		return true
+		return false, ""
 	end
 	local cur = captureRewardSnapshot()
-	if cur.ToolCount > (before.ToolCount or 0) then
-		return true
-	end
-	local bVals = before.Values or {}
-	local cVals = cur.Values or {}
-	for k, cv in pairs(cVals) do
-		local bv = bVals[k]
-		if bv ~= nil and bv ~= cv then
-			-- Ignore volatile combat/stamina/HP/position stats so only real reward gains trigger!
-			local kLow = string.lower(k)
-			if not string.find(kLow, "hp", 1, true)
-				and not string.find(kLow, "health", 1, true)
-				and not string.find(kLow, "energy", 1, true)
-				and not string.find(kLow, "stamina", 1, true)
-				and not string.find(kLow, "dodge", 1, true)
-				and not string.find(kLow, "ken", 1, true)
-				and not string.find(kLow, "buso", 1, true)
-				and not string.find(kLow, "cooldown", 1, true)
-				and not string.find(kLow, "time", 1, true)
-			then
-				return true
-			end
+	for k, cv in pairs(cur.Gems) do
+		local bv = before.Gems and before.Gems[k]
+		if type(bv) == "number" and cv > bv then
+			return true, string.format("+%d Gem", math.floor(cv - bv))
 		end
 	end
-	return false
+	for k, cv in pairs(cur.Levels) do
+		local bv = before.Levels and before.Levels[k]
+		if type(bv) == "number" and cv > bv then
+			return true, string.format("+%d Lv(EXP)", math.floor(cv - bv))
+		end
+	end
+	for k, cv in pairs(cur.Exps) do
+		local bv = before.Exps and before.Exps[k]
+		if type(bv) == "number" and cv > bv then
+			return true, "+EXP"
+		end
+	end
+	if STATE.RewardSignalAt > 0 and STATE.RewardSignalAt >= (STATE.ActiveChestStartedAt or 0) then
+		return true, "+EXP/Gem"
+	end
+	return false, ""
 end
 
 local function isBoardTemplateStillPointingAt(part)
@@ -2330,7 +2321,7 @@ local function dumpSimpleValue(val, depth)
 end
 
 local function copyBrowserProbeLog()
-	local out = { "=== ZxT HYDRA HOP v2.9 REMOTE PROBE ===" }
+	local out = { "=== ZxT HYDRA HOP v3.0 REMOTE PROBE ===" }
 	local function add(s) table.insert(out, tostring(s)) end
 	add("PlaceId=" .. tostring(game.PlaceId) .. " | JobId=" .. tostring(game.JobId))
 	add("NowEpoch=" .. tostring(math.floor(getNowEpochSeconds())) .. " | Hydra=" .. tostring(STATE.HydraStatusText))
@@ -2519,16 +2510,15 @@ local function stepMain(dt)
 		STATE.Status = _vn("Th~E1~BA~A5y r~C6~B0~C6~A1ng Hydra -> ") .. STATE.ActiveChestLabel
 	end
 
-	-- PHASE 1: LOOTING AN ACTIVE HYDRA CHEST UNTIL REWARD IS ACTUALLY CONFIRMED (Never leave early!)
+	-- PHASE 1: STRICT EXP/GEM LOOTING (Stay on chest until EXP or Gem strictly INCREASES!)
 	if STATE.Phase == "LOOTING" then
 		local part = STATE.ActiveChestPart
 		local chestGone = (not part or not part.Parent)
-		local rewardChanged = hasRewardSnapshotChanged(STATE.PreLootSnapshot)
+		local expGemGained, gainReason = hasRewardSnapshotChanged(STATE.PreLootSnapshot)
 		local elapsedTotal = now - STATE.ActiveChestStartedAt
 
 		if chestGone or elapsedTotal >= CONFIG.ChestMaxWaitSec then
-			local confirmed = chestGone or rewardChanged
-			if confirmed then
+			if expGemGained then
 				markChestLooted(part)
 				STATE.LootedThisServer = STATE.LootedThisServer + 1
 				STATE.TotalLooted = STATE.TotalLooted + 1
@@ -2538,7 +2528,6 @@ local function stepMain(dt)
 				STATE.PostRewardHoldUntil = now + (CONFIG.PostRewardHopDelaySec or 1.8)
 				savePersistentState()
 			else
-				-- Timed out without confirmed reward: only skip this specific Part so other chests still get checked!
 				if part then
 					STATE.LootedParts[part] = true
 				end
@@ -2551,34 +2540,36 @@ local function stepMain(dt)
 				instantToCFrame(root, CFrame.new(root.Position.X, 45, root.Position.Z))
 			end
 			if STATE.Enabled then
-				if confirmed then
+				if expGemGained then
 					STATE.Phase = "HOP_SCAN"
 					STATE.LastRemoteFetchAt = -10
 					STATE.LastBrowserScanAt = -10
-					STATE.Status = _vn("~C4~90~C3~A3 x~C3~A1c nh~E1~BA~ADn nh~E1~BA~ADn qu~C3~A0 r~C6~B0~C6~A1ng! Chu~E1~BA~A9n b~E1~BB~8B hop SV ti~E1~BA~BFp...")
+					STATE.Status = string.format(_vn("~C4~90~C3~A3 nh~E1~BA~ADn %s! Chu~E1~BA~A9n b~E1~BB~8B hop SV ti~E1~BA~BFp..."), gainReason)
 				else
 					STATE.Phase = "LOOT_CHECK"
-					STATE.LootCheckSince = now - math.max(0, CONFIG.EntryChestCheckSec - 2.5)
+					STATE.LootCheckSince = now - math.max(0, CONFIG.EntryChestCheckSec - 3.0)
 					STATE.LastChestScanAt = -10
-					STATE.Status = _vn("R~C6~B0~C6~A1ng n~C3~A0y ch~C6~B0a r~C6~A1i qu~C3~A0 -> Qu~C3~A9t l~E1~BA~A1i r~C6~B0~C6~A1ng kh~C3~A1c...")
+					STATE.Status = _vn("R~C6~B0~C6~A1ng m~E1~BA~A5t/ch~C6~B0a t~C4~83ng EXP-Gem -> Soi l~E1~BA~A1i r~C6~B0~C6~A1ng kh~C3~A1c...")
 				end
 			else
 				STATE.Phase = "IDLE"
-				STATE.Status = confirmed and _vn("~C4~90~C3~A3 Auto nh~E1~BA~B7t xong r~C6~B0~C6~A1ng Hydra! (~C4~90ang canh r~C6~B0~C6~A1ng m~E1~BB~9Bi...)") or _vn("Ch~C6~B0a th~E1~BA~A5y qu~C3~A0 r~C6~A1i t~E1~BB~AB r~C6~B0~C6~A1ng n~C3~A0y -> Ti~E1~BA~BFp t~E1~BB~A5c canh...")
+				STATE.Status = expGemGained and string.format(_vn("~C4~90~C3~A3 nh~E1~BA~ADn %s t~E1~BB~AB r~C6~B0~C6~A1ng Hydra!"), gainReason) or _vn("Ch~C6~B0a th~E1~BA~A5y t~C4~83ng EXP/Gem -> Ti~E1~BA~BFp t~E1~BB~A5c canh r~C6~B0~C6~A1ng...")
 			end
 			return
 		end
 
 		local baseYOff = tonumber(STATE.ActiveChestYOff) or 3.0
 		local heldSec = (STATE.ActiveChestArrivedAt > 0) and (now - STATE.ActiveChestArrivedAt) or 0
-		-- If holding >= 1.5s without reward yet, dip slightly into chest hitbox so Touched triggers 100%
+		-- Cycle slight Y offsets into the chest hitbox so Touched triggers 100% reliably
 		local yOff = baseYOff
-		if heldSec >= 1.5 then
-			local stepIdx = math.floor((heldSec - 1.5) / 0.8) % 3
+		if heldSec >= 1.0 then
+			local stepIdx = math.floor((heldSec - 1.0) / 0.7) % 4
 			if stepIdx == 0 then
 				yOff = 1.2
 			elseif stepIdx == 1 then
-				yOff = 0.3
+				yOff = 0.2
+			elseif stepIdx == 2 then
+				yOff = -0.3
 			else
 				yOff = 2.4
 			end
@@ -2599,20 +2590,15 @@ local function stepMain(dt)
 
 		if STATE.ActiveChestArrivedAt == 0 then
 			STATE.ActiveChestArrivedAt = now
-			if isBoardTemplateStillPointingAt(part) then
-				STATE.ActiveChestHadBoard = true
-			end
 		end
-		if (now - STATE.LastChestTouchAt) >= 0.16 then
+		if (now - STATE.LastChestTouchAt) >= 0.15 then
 			STATE.LastChestTouchAt = now
 			touchChestPart(root, part)
 		end
 
 		heldSec = now - STATE.ActiveChestArrivedAt
-		local boardStillActive = isBoardTemplateStillPointingAt(part)
-		-- STRICT confirmation: ONLY confirm if PlayerStats/Backpack/Toast changed, OR BoardTemplate was active and disappeared!
-		local boardClaimed = STATE.ActiveChestHadBoard and (not boardStillActive) and (heldSec >= 2.0)
-		local rewardConfirmed = (heldSec >= CONFIG.ChestMinHoldSec) and (rewardChanged or boardClaimed)
+		-- STRICT GATE: ONLY finish & hop when EXP or Gem strictly INCREASES!
+		local rewardConfirmed = expGemGained and (heldSec >= CONFIG.ChestMinHoldSec)
 		local timedOut = (heldSec >= CONFIG.ChestConfirmWaitSec)
 
 		if rewardConfirmed or timedOut then
@@ -2626,7 +2612,6 @@ local function stepMain(dt)
 				STATE.PostRewardHoldUntil = now + (CONFIG.PostRewardHopDelaySec or 1.8)
 				savePersistentState()
 			else
-				-- Timed out after 14s with no reward change: skip only this Part (do NOT lock out other chests!)
 				STATE.LootedParts[part] = true
 			end
 			STATE.ActiveChestPart = nil
@@ -2641,21 +2626,21 @@ local function stepMain(dt)
 					STATE.Phase = "HOP_SCAN"
 					STATE.LastRemoteFetchAt = -10
 					STATE.LastBrowserScanAt = -10
-					STATE.Status = _vn("~C4~90~C3~A3 nh~E1~BA~ADn qu~C3~A0 r~C6~B0~C6~A1ng Hydra! Ngh~E1~BB~89 1.8s r~E1~BB~93i Hop SV ti~E1~BA~BFp...")
+					STATE.Status = string.format(_vn("~C4~90~C3~A3 nh~E1~BA~ADn %s! Ngh~E1~BB~89 1.8s r~E1~BB~93i Hop SV ti~E1~BA~BFp..."), gainReason)
 				else
 					STATE.Phase = "LOOT_CHECK"
-					STATE.LootCheckSince = now - math.max(0, CONFIG.EntryChestCheckSec - 2.5)
+					STATE.LootCheckSince = now - math.max(0, CONFIG.EntryChestCheckSec - 3.0)
 					STATE.LastChestScanAt = -10
-					STATE.Status = _vn("Ch~C6~B0a th~E1~BA~A5y qu~C3~A0 sau 14s -> Ki~E1~BB~83m tra r~C6~B0~C6~A1ng kh~C3~A1c...")
+					STATE.Status = _vn("Ch~C6~B0a t~C4~83ng EXP/Gem sau 45s -> Ki~E1~BB~83m tra r~C6~B0~C6~A1ng kh~C3~A1c...")
 				end
 			else
 				STATE.Phase = "IDLE"
-				STATE.Status = rewardConfirmed and _vn("~C4~90~C3~A3 Auto nh~E1~BA~B7t & nh~E1~BA~ADn qu~C3~A0 r~C6~B0~C6~A1ng Hydra! (Auto Hop: OFF)") or _vn("Ch~C6~B0a nh~E1~BA~ADn ~C4~91~C6~B0~E1~BB~A3c qu~C3~A0 -> Canh r~C6~B0~C6~A1ng ti~E1~BA~BFp...")
+				STATE.Status = rewardConfirmed and string.format(_vn("~C4~90~C3~A3 Auto nh~E1~BA~B7t (%s)! (Auto Hop: OFF)"), gainReason) or _vn("Ch~C6~B0a t~C4~83ng EXP/Gem -> Canh r~C6~B0~C6~A1ng ti~E1~BA~BFp...")
 			end
 			return
 		end
 
-		STATE.Status = string.format(_vn("~C4~90ang m~E1~BB~9F & ch~E1~BB~9D x~C3~A1c nh~E1~BA~ADn qu~C3~A0: %s (%.1fs/%.0fs)"), tostring(STATE.ActiveChestLabel), heldSec, CONFIG.ChestConfirmWaitSec)
+		STATE.Status = string.format(_vn("~C4~90ang m~E1~BB~9F r~C6~B0~C6~A1ng ch~E1~BB~9D t~C4~83ng EXP/Gem: %s (%.1fs/%.0fs)"), tostring(STATE.ActiveChestLabel), heldSec, CONFIG.ChestConfirmWaitSec)
 		return
 	end
 
@@ -3093,7 +3078,7 @@ local function buildUI()
 	titleLbl.Size = UDim2.new(1, -68, 1, 0)
 	titleLbl.Position = UDim2.fromOffset(10, 0)
 	titleLbl.BackgroundTransparency = 1
-	titleLbl.Text = "ZxT HYDRA HOP v2.9 (CHAC QUA)"
+	titleLbl.Text = "ZxT HYDRA HOP v3.0 (EXP/GEM)"
 	titleLbl.Font = Enum.Font.GothamBold
 	titleLbl.TextSize = 11
 	titleLbl.TextColor3 = Color3.fromRGB(255, 225, 115)
@@ -3361,22 +3346,7 @@ table.insert(STATE.Connections, TeleportService.TeleportInitFailed:Connect(funct
 	STATE.Status = string.format(_vn("B~C3~A1o %s -> V~E1~BA~ABn x~E1~BA~A3 Join ti~E1~BA~BFp..."), tostring(teleportResult and teleportResult.Name or "Full"))
 end))
 
--- Instant reward confirmation watchers (Backpack item added + reward notification text)
-local function bindBackpackWatcher()
-	local bp = LocalPlayer and LocalPlayer:FindFirstChild("Backpack")
-	if bp then
-		table.insert(STATE.Connections, bp.ChildAdded:Connect(function()
-			if STATE.Phase == "LOOTING" then
-				STATE.RewardSignalAt = os.clock()
-			end
-		end))
-	end
-end
-bindBackpackWatcher()
-table.insert(STATE.Connections, LocalPlayer.CharacterAdded:Connect(function()
-	task.delay(0.5, bindBackpackWatcher)
-end))
-
+-- Strict EXP / Gem reward notification watcher (only triggers on explicit Gem or EXP gain text!)
 local pGuiWatch = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
 if pGuiWatch then
 	table.insert(STATE.Connections, pGuiWatch.DescendantAdded:Connect(function(desc)
@@ -3387,11 +3357,9 @@ if pGuiWatch then
 			task.defer(function()
 				if not desc or not desc.Parent or STATE.Phase ~= "LOOTING" then return end
 				local low = string.lower(stripRichTags(desc.Text))
-				if string.find(low, "obtained", 1, true)
-					or string.find(low, "earned", 1, true)
-					or string.find(low, "you got", 1, true)
-					or string.find(low, "received", 1, true)
-				then
+				local hasGemToast = string.find(low, "gem", 1, true) and (string.find(low, "earned", 1, true) or string.find(low, "+", 1, true) or string.find(low, "received", 1, true))
+				local hasExpToast = string.find(low, "exp", 1, true) and (string.find(low, "earned", 1, true) or string.find(low, "+", 1, true) or string.find(low, "gained", 1, true) or string.find(low, "received", 1, true))
+				if hasGemToast or hasExpToast then
 					STATE.RewardSignalAt = os.clock()
 				end
 			end)
