@@ -71,7 +71,7 @@ local CONFIG = {
 	Sea2PlaceId = 6381829480,
 	ReloadUrl = (type(env.ZxT_HydraHopUrl) == "string" and env.ZxT_HydraHopUrl ~= "")
 		and env.ZxT_HydraHopUrl
-		or "https://raw.githubusercontent.com/anhmeke29-glitch/ZxT-Pro/refs/heads/main/ZxT_HydraHop.lua",
+		or "https://raw.githubusercontent.com/anhmeke29-glitch/Hiphop/refs/heads/main/ZxT_HydraHop.lua",
 	StateFile = "ZxT_HydraHop_State_v2.json",
 	CacheScriptFile = "ZxT_HydraHop_Cache.lua",
 	AutoExecFolder = "autoexec",
