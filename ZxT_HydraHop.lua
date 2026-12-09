@@ -1,5 +1,5 @@
--- Zaibeocuto x Traianimeirl | Standalone Hydra & Sea King Hop + Boss Fight Sea 2 v2.6
--- Fix Persistent ON/OFF Toggle Save (Preserve State on Reload + Resilient File/Env/QOT State Sync) | Repo Hiphop
+-- Zaibeocuto x Traianimeirl | Standalone Hydra Hop + Auto Fight + Auto Loot Sea 2 v2.7
+-- Hydra Only (<24h Strict 5 Milestones: 04:20-04:23 | 08:45-08:50 | 13:15-13:20 | 17:45-17:50 | 22:25-22:30) | No Sea King | No >1 Day Servers | Repo Hiphop
 local function _vn(s)
 	return (string.gsub(s, "~(%x%x)", function(h)
 		return string.char(tonumber(h, 16))
@@ -48,7 +48,8 @@ end
 -- CONFIGURATION (Windows: 04:19-04:25 & 08:50-08:53 | Turbo Hop + Hydra Live)
 -- ============================================================================
 local CONFIG = {
-	-- Strict milestones: #1 is 04:20-04:23 only; #2 onward is -5m before up to exact milestone minute (NO +5m after!)
+	-- Strict Hydra-only milestones within 24 hours (IGNORE all servers >= 1 day!)
+	MaxAllowedUptimeSec = 86399,                 -- Strictly under 1 day (< 24:00:00)
 	TimeWindows = {
 		{ MinSec = 4 * 3600 + 20 * 60,  MaxSec = 4 * 3600 + 23 * 60 + 59,  SpawnSec = 4 * 3600 + 20 * 60,  Label = "04:20-04:23" },
 		{ MinSec = 8 * 3600 + 45 * 60,  MaxSec = 8 * 3600 + 50 * 60 + 59,  SpawnSec = 8 * 3600 + 50 * 60,  Label = "08:45-08:50" },
@@ -56,13 +57,6 @@ local CONFIG = {
 		{ MinSec = 17 * 3600 + 45 * 60, MaxSec = 17 * 3600 + 50 * 60 + 59, SpawnSec = 17 * 3600 + 50 * 60, Label = "17:45-17:50" },
 		{ MinSec = 22 * 3600 + 25 * 60, MaxSec = 22 * 3600 + 30 * 60 + 59, SpawnSec = 22 * 3600 + 30 * 60, Label = "22:25-22:30" },
 	},
-	DynamicRepeatBaseSec = 22 * 3600 + 30 * 60,  -- Repeat every +4h20m after 22:30:00 (1d 02:50, 1d 07:10, ...)
-	DynamicRepeatStepSec = 4 * 3600 + 20 * 60,   -- +4h20m00s (15600s)
-	DynamicEarlySec = 5 * 60,                    -- Subtract up to 5m before each subsequent milestone
-	DynamicLateSec = 59,                         -- NO +5m after: ends at :59 of the exact milestone minute
-	SeaKingStepSec = 3600,                       -- Sea King (Sea Beast): every 1 hour
-	SeaKingEarlyMinSec = 58 * 60,                -- Strict -2m before hour (:58:00 -> 00:58, 01:58, 02:58...)
-	SeaKingEarlyMaxSec = 59 * 60 + 59,           -- Strict -1m before hour (:59:59 -> 00:59, 01:59, 02:59...)
 	BossHoverHeight = 48,                        -- Safe hover height above boss
 	BossMinWaterClearance = 52,                  -- Strict clearance above sea surface for Devil Fruit users
 	BossHitboxSize = 44,                         -- Hitbox expansion size on Hydra / Sea King
@@ -100,7 +94,6 @@ local GUI_NAME = "ZxTHydraHopGui"
 
 local STATE = {
 	Enabled = false,
-	HopMode = "HYDRA", -- "HYDRA" | "SEAKING"
 	HoldOnHydraLive = true, -- Default ON: NEVER hop while Boss is LIVE; wait until chest is looted & reward received!
 	AutoLootChest = true,   -- Default ON: Continuously auto-loot Boss chests (even when Auto Hop is OFF!)
 	AutoFightBoss = false,  -- Toggle: Teleport above Hydra / Sea King & auto-attack (M1 + Z/X/C/V + Anti-Water)
@@ -244,7 +237,7 @@ local function buildAutoReloadPayload()
 		.. 'repeat task.wait(0.25) until game:IsLoaded(); task.wait(2.0); '
 		.. 'local g=(type(getgenv)=="function" and getgenv()) or _G; '
 		.. 'if g._ZxTHydraHopJob==game.JobId then return end; '
-		.. 'g._ZxTHydraHopCarry={Enabled=%s,HopMode=%q,HoldOnHydraLive=%s,AutoLootChest=%s,AutoFightBoss=%s}; '
+		.. 'g._ZxTHydraHopCarry={Enabled=%s,HoldOnHydraLive=%s,AutoLootChest=%s,AutoFightBoss=%s}; '
 		.. 'local url=%q; local cf=%q; '
 		.. 'for i=1,5 do '
 		.. 'local ok,body=pcall(function() return game:HttpGet(url.."?hop="..tostring(os.time()).."_"..i) end); '
@@ -260,7 +253,6 @@ local function buildAutoReloadPayload()
 		.. 'end; '
 		.. 'end)',
 		tostring(STATE.Enabled == true),
-		tostring(STATE.HopMode or "HYDRA"),
 		tostring(STATE.HoldOnHydraLive == true),
 		tostring(STATE.AutoLootChest == true),
 		tostring(STATE.AutoFightBoss == true),
@@ -362,9 +354,6 @@ local function applyLoadedStateTable(data)
 	if data.Enabled ~= nil then
 		STATE.Enabled = (data.Enabled == true)
 	end
-	if data.HopMode == "SEAKING" or data.HopMode == "HYDRA" then
-		STATE.HopMode = data.HopMode
-	end
 	if data.HoldOnHydraLive ~= nil then
 		STATE.HoldOnHydraLive = (data.HoldOnHydraLive == true)
 	end
@@ -387,7 +376,6 @@ local function savePersistentState()
 	end
 	local payload = {
 		Enabled = STATE.Enabled == true,
-		HopMode = (STATE.HopMode == "SEAKING") and "SEAKING" or "HYDRA",
 		HoldOnHydraLive = STATE.HoldOnHydraLive == true,
 		AutoLootChest = STATE.AutoLootChest == true,
 		AutoFightBoss = STATE.AutoFightBoss == true,
@@ -534,7 +522,6 @@ end
 -- MODULE 1: LIVE HYDRA DETECTOR (Exact Same Detection Logic as Main Farm Script)
 -- ============================================================================
 local HYDRA_KEYS = { "hydraseaking", "hydrasb", "hydra" }
-local SEAKING_KEYS = { "seaking", "serpent", "seabeast", "seamonster" }
 local HYDRA_EXCLUDE = {
 	"forger", "summon", "lore", "quest", "codex", "test", "dummy",
 	"fortress", "voyager", "mask", "galleon", "smasher", "fang",
@@ -553,18 +540,6 @@ local function isTargetBossNameMatch(rawName)
 		if string.find(norm, ex, 1, true) then
 			return false
 		end
-	end
-	if STATE.HopMode == "SEAKING" then
-		-- In Sea King mode, exclude Hydra models so we track real Sea King / Sea Beast
-		if string.find(norm, "hydra", 1, true) then
-			return false
-		end
-		for _, k in ipairs(SEAKING_KEYS) do
-			if string.find(norm, k, 1, true) then
-				return true
-			end
-		end
-		return false
 	end
 	for _, k in ipairs(HYDRA_KEYS) do
 		if string.find(norm, k, 1, true) then
@@ -810,29 +785,17 @@ local function scanHydraLiveStatus()
 		end
 	end
 
-	-- ONLY use real in-game countdown timer (NEVER estimate from server uptime!).
-	-- In Sea King mode, SeaTimerSec IS the real Sea King countdown; in Hydra mode, never confuse Sea King's timer with Hydra.
-	local soonSec = nil
-	if not foundLive and STATE.HopMode == "SEAKING" then
-		if type(seaSec) == "number" and seaSec >= 1 and seaSec <= CONFIG.BossSoonThresholdSec then
-			soonSec = seaSec
-		end
-	end
-
-	local bossTag = (STATE.HopMode == "SEAKING") and "Sea King" or "Hydra"
 	STATE.HydraLive = foundLive
 	STATE.LiveBossModel = foundModel
 	STATE.LiveBossRoot = foundRoot
-	STATE.LiveBossName = (foundName ~= "" and foundName) or bossTag
-	STATE.BossSpawningSoon = (not foundLive) and (soonSec ~= nil)
-	STATE.BossSoonSec = soonSec
+	STATE.LiveBossName = (foundName ~= "" and foundName) or "Hydra"
+	STATE.BossSpawningSoon = false
+	STATE.BossSoonSec = nil
 	STATE.HydraHpText = hpSummary
 	if foundLive then
-		STATE.HydraStatusText = bossTag .. ": LIVE!" .. hpSummary
-	elseif soonSec ~= nil then
-		STATE.HydraStatusText = string.format(bossTag .. ": " .. _vn("S~E1~BA~AEP RA (%02d:%02d)"), math.floor(soonSec / 60), soonSec % 60)
+		STATE.HydraStatusText = "Hydra: LIVE!" .. hpSummary
 	else
-		STATE.HydraStatusText = bossTag .. ": " .. _vn("CH~C6~AFA C~C3~93") .. " | Sea: " .. STATE.SeaTimerText
+		STATE.HydraStatusText = "Hydra: " .. _vn("CH~C6~AFA C~C3~93")
 	end
 	return foundLive
 end
@@ -1642,55 +1605,13 @@ local function getMatchedWindowLabel(uptimeSec)
 	if type(uptimeSec) ~= "number" then
 		return nil
 	end
-	if STATE.HopMode == "SEAKING" then
-		-- Strict -2m to -1m BEFORE each hour: 00:58-00:59, 01:58-01:59, 02:58-02:59, ..., 17:58-17:59, 1d 00:58-00:59...
-		local step = CONFIG.SeaKingStepSec
-		local minOff = CONFIG.SeaKingEarlyMinSec
-		local maxOff = CONFIG.SeaKingEarlyMaxSec
-		if uptimeSec < minOff then
-			return nil
-		end
-		local offset = uptimeSec % step
-		if offset >= minOff and offset <= maxOff then
-			local hourBase = uptimeSec - offset
-			local sd = math.floor(hourBase / 86400)
-			local sh = math.floor((hourBase % 86400) / 3600)
-			if sd > 0 then
-				return string.format("%dd %02d:58-%02d:59", sd, sh, sh)
-			end
-			return string.format("%02d:58-%02d:59", sh, sh)
-		end
+	-- Reject all servers >= 1 day (24:00:00+)
+	if uptimeSec >= 86400 or uptimeSec > CONFIG.MaxAllowedUptimeSec then
 		return nil
 	end
 	for _, win in ipairs(CONFIG.TimeWindows) do
 		if uptimeSec >= win.MinSec and uptimeSec <= win.MaxSec then
 			return win.Label
-		end
-	end
-	-- Dynamic continuation from 22:30:00 (+4h20m every cycle), each with -5m before and +5m after
-	local baseSec = CONFIG.DynamicRepeatBaseSec
-	local stepSec = CONFIG.DynamicRepeatStepSec
-	local earlySec = CONFIG.DynamicEarlySec
-	local lateSec = CONFIG.DynamicLateSec
-	if uptimeSec >= (baseSec + stepSec - earlySec) then
-		local k = math.floor(((uptimeSec - baseSec) + earlySec) / stepSec)
-		if k >= 1 then
-			local spawnSec = baseSec + k * stepSec
-			local minS = spawnSec - earlySec
-			local maxS = spawnSec + lateSec
-			if uptimeSec >= minS and uptimeSec <= maxS then
-				local sd = math.floor(minS / 86400)
-				local sRem = minS % 86400
-				local sh = math.floor(sRem / 3600)
-				local sm = math.floor((sRem % 3600) / 60)
-				local endDisp = spawnSec
-				local eh = math.floor((endDisp % 86400) / 3600)
-				local em = math.floor((endDisp % 3600) / 60)
-				if sd > 0 then
-					return string.format("%dd %02d:%02d-%02d:%02d", sd, sh, sm, eh, em)
-				end
-				return string.format("%02d:%02d-%02d:%02d", sh, sm, eh, em)
-			end
 		end
 	end
 	return nil
@@ -2356,7 +2277,7 @@ local function dumpSimpleValue(val, depth)
 end
 
 local function copyBrowserProbeLog()
-	local out = { "=== ZxT HOP v2.6 REMOTE PROBE ===" }
+	local out = { "=== ZxT HYDRA HOP v2.7 REMOTE PROBE ===" }
 	local function add(s) table.insert(out, tostring(s)) end
 	add("PlaceId=" .. tostring(game.PlaceId) .. " | JobId=" .. tostring(game.JobId))
 	add("NowEpoch=" .. tostring(math.floor(getNowEpochSeconds())) .. " | Hydra=" .. tostring(STATE.HydraStatusText))
@@ -3047,7 +2968,7 @@ local function buildUI()
 	titleLbl.Size = UDim2.new(1, -68, 1, 0)
 	titleLbl.Position = UDim2.fromOffset(10, 0)
 	titleLbl.BackgroundTransparency = 1
-	titleLbl.Text = "ZxT HOP v2.6 (LUU ON/OFF)"
+	titleLbl.Text = "ZxT HYDRA HOP v2.7 (<24H)"
 	titleLbl.Font = Enum.Font.GothamBold
 	titleLbl.TextSize = 11
 	titleLbl.TextColor3 = Color3.fromRGB(255, 225, 115)
@@ -3092,20 +3013,12 @@ local function buildUI()
 	statusLbl.Text = STATE.Status
 
 	local hopHydraBtn = Instance.new("TextButton", panel)
-	hopHydraBtn.Size = UDim2.new(0.5, -11, 0, 34)
+	hopHydraBtn.Size = UDim2.new(1, -16, 0, 34)
 	hopHydraBtn.Position = UDim2.fromOffset(8, 120)
 	hopHydraBtn.Font = Enum.Font.GothamBold
 	hopHydraBtn.TextSize = 11
 	hopHydraBtn.TextColor3 = Color3.new(1, 1, 1)
 	Instance.new("UICorner", hopHydraBtn).CornerRadius = UDim.new(0, 7)
-
-	local hopSeaKingBtn = Instance.new("TextButton", panel)
-	hopSeaKingBtn.Size = UDim2.new(0.5, -11, 0, 34)
-	hopSeaKingBtn.Position = UDim2.new(0.5, 3, 0, 120)
-	hopSeaKingBtn.Font = Enum.Font.GothamBold
-	hopSeaKingBtn.TextSize = 11
-	hopSeaKingBtn.TextColor3 = Color3.new(1, 1, 1)
-	Instance.new("UICorner", hopSeaKingBtn).CornerRadius = UDim.new(0, 7)
 
 	local fightBossBtn = Instance.new("TextButton", panel)
 	fightBossBtn.Size = UDim2.new(1, -16, 0, 28)
@@ -3132,33 +3045,26 @@ local function buildUI()
 	Instance.new("UICorner", lootNowBtn).CornerRadius = UDim.new(0, 7)
 
 	local function refreshToggleVisual()
-		if STATE.Enabled and STATE.HopMode == "HYDRA" then
+		if STATE.Enabled then
 			hopHydraBtn.BackgroundColor3 = Color3.fromRGB(32, 145, 92)
-			hopHydraBtn.Text = "HOP HYDRA: ON"
+			hopHydraBtn.Text = _vn("AUTO HOP HYDRA (5 M~E1~BB~90C <24H): ON")
 		else
 			hopHydraBtn.BackgroundColor3 = Color3.fromRGB(48, 54, 70)
-			hopHydraBtn.Text = "HOP HYDRA: OFF"
-		end
-		if STATE.Enabled and STATE.HopMode == "SEAKING" then
-			hopSeaKingBtn.BackgroundColor3 = Color3.fromRGB(28, 122, 185)
-			hopSeaKingBtn.Text = "HOP SEA KING: ON"
-		else
-			hopSeaKingBtn.BackgroundColor3 = Color3.fromRGB(48, 54, 70)
-			hopSeaKingBtn.Text = "HOP SEA KING: OFF"
+			hopHydraBtn.Text = _vn("AUTO HOP HYDRA (5 M~E1~BB~90C <24H): OFF")
 		end
 		if STATE.AutoFightBoss then
 			fightBossBtn.BackgroundColor3 = Color3.fromRGB(195, 58, 52)
-			fightBossBtn.Text = _vn("AUTO ~C4~90~C3~81NH BOSS (HYDRA / SEA KING): ON")
+			fightBossBtn.Text = _vn("AUTO ~C4~90~C3~81NH HYDRA: ON")
 		else
 			fightBossBtn.BackgroundColor3 = Color3.fromRGB(48, 54, 70)
-			fightBossBtn.Text = _vn("AUTO ~C4~90~C3~81NH BOSS (HYDRA / SEA KING): OFF")
+			fightBossBtn.Text = _vn("AUTO ~C4~90~C3~81NH HYDRA: OFF")
 		end
 		if STATE.HoldOnHydraLive then
 			holdLiveBtn.BackgroundColor3 = Color3.fromRGB(180, 118, 28)
-			holdLiveBtn.Text = _vn("Boss LIVE / Timer <=5p: GI~E1~BB~AE SV (ON)")
+			holdLiveBtn.Text = _vn("Hydra LIVE: GI~E1~BB~AE SV ~C4~90~E1~BA~BEN KHI NH~E1~BA~ACN QU~C3~80 (ON)")
 		else
 			holdLiveBtn.BackgroundColor3 = Color3.fromRGB(42, 48, 64)
-			holdLiveBtn.Text = _vn("Boss LIVE / Timer <=5p: V~E1~BA~AAN HOP (OFF)")
+			holdLiveBtn.Text = _vn("Hydra LIVE: V~E1~BA~AAN HOP TI~E1~BA~BEP (OFF)")
 		end
 		if STATE.AutoLootChest then
 			lootNowBtn.BackgroundColor3 = Color3.fromRGB(30, 135, 165)
@@ -3191,21 +3097,9 @@ local function buildUI()
 	Instance.new("UICorner", resetVisBtn).CornerRadius = UDim.new(0, 6)
 
 	hopHydraBtn.Activated:Connect(function()
-		if STATE.Enabled and STATE.HopMode == "HYDRA" then
+		if STATE.Enabled then
 			stopCycle()
 		else
-			STATE.HopMode = "HYDRA"
-			STATE.JoinCursor = 1
-			startCycle()
-		end
-		refreshToggleVisual()
-	end)
-
-	hopSeaKingBtn.Activated:Connect(function()
-		if STATE.Enabled and STATE.HopMode == "SEAKING" then
-			stopCycle()
-		else
-			STATE.HopMode = "SEAKING"
 			STATE.JoinCursor = 1
 			startCycle()
 		end
