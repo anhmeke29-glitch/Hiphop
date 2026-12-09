@@ -1,5 +1,5 @@
--- Zaibeocuto x Traianimeirl | Standalone Hydra & Sea King Hop + Boss Fight Sea 2 v2.5
--- Bulletproof Loadstring Auto-Re-Execute (Single Clean QOT + 5x Retry Loader + Local Cache Fallback + HUD QOT Indicator)
+-- Zaibeocuto x Traianimeirl | Standalone Hydra & Sea King Hop + Boss Fight Sea 2 v2.6
+-- Fix Persistent ON/OFF Toggle Save (Preserve State on Reload + Resilient File/Env/QOT State Sync) | Repo Hiphop
 local function _vn(s)
 	return (string.gsub(s, "~(%x%x)", function(h)
 		return string.char(tonumber(h, 16))
@@ -8,7 +8,7 @@ end
 
 local env = (type(getgenv) == "function" and getgenv()) or _G
 if type(env.StopZxTHydraHop) == "function" then
-	pcall(env.StopZxTHydraHop)
+	pcall(env.StopZxTHydraHop, true)
 end
 
 -- Wait until game & LocalPlayer are fully loaded (critical when auto-executed on server join)
@@ -238,12 +238,13 @@ local function prefetchCacheAsync()
 end
 
 local function buildAutoReloadPayload()
-	-- Resilient 5-attempt loader for mobile/Delta queue_on_teleport (retries HttpGet if network is still initializing + local cache fallback)
+	-- Resilient 5-attempt loader + carries current ON/OFF toggles in getgenv() as backup if filesystem is unavailable
 	return string.format(
 		'task.spawn(function() '
 		.. 'repeat task.wait(0.25) until game:IsLoaded(); task.wait(2.0); '
 		.. 'local g=(type(getgenv)=="function" and getgenv()) or _G; '
 		.. 'if g._ZxTHydraHopJob==game.JobId then return end; '
+		.. 'g._ZxTHydraHopCarry={Enabled=%s,HopMode=%q,HoldOnHydraLive=%s,AutoLootChest=%s,AutoFightBoss=%s}; '
 		.. 'local url=%q; local cf=%q; '
 		.. 'for i=1,5 do '
 		.. 'local ok,body=pcall(function() return game:HttpGet(url.."?hop="..tostring(os.time()).."_"..i) end); '
@@ -253,10 +254,16 @@ local function buildAutoReloadPayload()
 		.. 'end; '
 		.. 'task.wait(1.8); '
 		.. 'end; '
-		.. 'if type(isfile)=="function" and type(readfile)=="function" and isfile(cf) then '
-		.. 'local fn=loadstring(readfile(cf)); if fn then fn() end; '
+		.. 'if type(readfile)=="function" then '
+		.. 'local okc,cached=pcall(readfile,cf); '
+		.. 'if okc and type(cached)=="string" and #cached>500 then local fn=loadstring(cached); if fn then fn() end end; '
 		.. 'end; '
 		.. 'end)',
+		tostring(STATE.Enabled == true),
+		tostring(STATE.HopMode or "HYDRA"),
+		tostring(STATE.HoldOnHydraLive == true),
+		tostring(STATE.AutoLootChest == true),
+		tostring(STATE.AutoFightBoss == true),
 		CONFIG.ReloadUrl,
 		CONFIG.CacheScriptFile
 	)
@@ -326,65 +333,99 @@ local function pruneVisited()
 	end
 end
 
-local function savePersistentState()
-	if type(writefile) ~= "function" then
-		return
+local function getWriteFileFn()
+	return (type(writefile) == "function" and writefile)
+		or (type(env) == "table" and type(env.writefile) == "function" and env.writefile)
+		or nil
+end
+
+local function getReadFileFn()
+	return (type(readfile) == "function" and readfile)
+		or (type(env) == "table" and type(env.readfile) == "function" and env.readfile)
+		or nil
+end
+
+local function applyLoadedStateTable(data)
+	if type(data) ~= "table" then
+		return false
 	end
+	if type(data.VisitedJobs) == "table" then
+		STATE.VisitedJobs = data.VisitedJobs
+		pruneVisited()
+	end
+	if data.TotalLooted ~= nil then
+		STATE.TotalLooted = tonumber(data.TotalLooted) or STATE.TotalLooted
+	end
+	if data.TotalHops ~= nil then
+		STATE.TotalHops = tonumber(data.TotalHops) or STATE.TotalHops
+	end
+	if data.Enabled ~= nil then
+		STATE.Enabled = (data.Enabled == true)
+	end
+	if data.HopMode == "SEAKING" or data.HopMode == "HYDRA" then
+		STATE.HopMode = data.HopMode
+	end
+	if data.HoldOnHydraLive ~= nil then
+		STATE.HoldOnHydraLive = (data.HoldOnHydraLive == true)
+	end
+	if data.AutoLootChest ~= nil then
+		STATE.AutoLootChest = (data.AutoLootChest == true)
+	end
+	if data.AutoFightBoss ~= nil then
+		STATE.AutoFightBoss = (data.AutoFightBoss == true)
+	end
+	return true
+end
+
+local function savePersistentState()
 	pruneVisited()
-	pcall(function()
-		local payload = {
-			Enabled = STATE.Enabled == true,
-			HopMode = STATE.HopMode,
-			HoldOnHydraLive = STATE.HoldOnHydraLive == true,
-			AutoLootChest = STATE.AutoLootChest == true,
-			AutoFightBoss = STATE.AutoFightBoss == true,
-			TotalLooted = STATE.TotalLooted,
-			TotalHops = STATE.TotalHops,
-			VisitedJobs = STATE.VisitedJobs,
-			SavedAt = os.time(),
-		}
-		writefile(CONFIG.StateFile, HttpService:JSONEncode(payload))
-	end)
+	local cleanVisited = {}
+	for k, ts in pairs(STATE.VisitedJobs) do
+		if type(k) == "string" and k ~= "" and type(ts) == "number" then
+			cleanVisited[k] = math.floor(ts)
+		end
+	end
+	local payload = {
+		Enabled = STATE.Enabled == true,
+		HopMode = (STATE.HopMode == "SEAKING") and "SEAKING" or "HYDRA",
+		HoldOnHydraLive = STATE.HoldOnHydraLive == true,
+		AutoLootChest = STATE.AutoLootChest == true,
+		AutoFightBoss = STATE.AutoFightBoss == true,
+		TotalLooted = tonumber(STATE.TotalLooted) or 0,
+		TotalHops = tonumber(STATE.TotalHops) or 0,
+		VisitedJobs = cleanVisited,
+		SavedAt = os.time(),
+	}
+	env._ZxTHydraHopSavedState = payload
+	local wf = getWriteFileFn()
+	if wf then
+		local okEnc, encoded = pcall(HttpService.JSONEncode, HttpService, payload)
+		if okEnc and type(encoded) == "string" and #encoded > 2 then
+			pcall(wf, CONFIG.StateFile, encoded)
+		end
+	end
 	syncAutoExecLoader()
 end
 
 local function loadPersistentState()
-	if type(isfile) ~= "function" or type(readfile) ~= "function" then
-		return
+	local loadedFromFile = false
+	local rf = getReadFileFn()
+	if rf then
+		local okRead, raw = pcall(rf, CONFIG.StateFile)
+		if okRead and type(raw) == "string" and #raw > 2 then
+			local okDec, data = pcall(HttpService.JSONDecode, HttpService, raw)
+			if okDec and type(data) == "table" then
+				loadedFromFile = applyLoadedStateTable(data)
+			end
+		end
 	end
-	pcall(function()
-		if not isfile(CONFIG.StateFile) then
-			return
+	if not loadedFromFile then
+		if type(env._ZxTHydraHopSavedState) == "table" then
+			applyLoadedStateTable(env._ZxTHydraHopSavedState)
+		elseif type(env._ZxTHydraHopCarry) == "table" then
+			applyLoadedStateTable(env._ZxTHydraHopCarry)
 		end
-		local raw = readfile(CONFIG.StateFile)
-		if type(raw) ~= "string" or #raw < 2 then
-			return
-		end
-		local ok, data = pcall(HttpService.JSONDecode, HttpService, raw)
-		if ok and type(data) == "table" then
-			if type(data.VisitedJobs) == "table" then
-				STATE.VisitedJobs = data.VisitedJobs
-				pruneVisited()
-			end
-			STATE.TotalLooted = tonumber(data.TotalLooted) or 0
-			STATE.TotalHops = tonumber(data.TotalHops) or 0
-			if data.Enabled == true then
-				STATE.Enabled = true
-			end
-			if data.HopMode == "SEAKING" or data.HopMode == "HYDRA" then
-				STATE.HopMode = data.HopMode
-			end
-			if data.HoldOnHydraLive ~= nil then
-				STATE.HoldOnHydraLive = (data.HoldOnHydraLive == true)
-			end
-			if data.AutoLootChest ~= nil then
-				STATE.AutoLootChest = (data.AutoLootChest == true)
-			end
-			if data.AutoFightBoss ~= nil then
-				STATE.AutoFightBoss = (data.AutoFightBoss == true)
-			end
-		end
-	end)
+	end
 end
 
 local function getCharRoot()
@@ -2315,7 +2356,7 @@ local function dumpSimpleValue(val, depth)
 end
 
 local function copyBrowserProbeLog()
-	local out = { "=== ZxT HOP v2.5 REMOTE PROBE ===" }
+	local out = { "=== ZxT HOP v2.6 REMOTE PROBE ===" }
 	local function add(s) table.insert(out, tostring(s)) end
 	add("PlaceId=" .. tostring(game.PlaceId) .. " | JobId=" .. tostring(game.JobId))
 	add("NowEpoch=" .. tostring(math.floor(getNowEpochSeconds())) .. " | Hydra=" .. tostring(STATE.HydraStatusText))
@@ -3006,7 +3047,7 @@ local function buildUI()
 	titleLbl.Size = UDim2.new(1, -68, 1, 0)
 	titleLbl.Position = UDim2.fromOffset(10, 0)
 	titleLbl.BackgroundTransparency = 1
-	titleLbl.Text = "ZxT HOP v2.5 (AUTO RE-RUN)"
+	titleLbl.Text = "ZxT HOP v2.6 (LUU ON/OFF)"
 	titleLbl.Font = Enum.Font.GothamBold
 	titleLbl.TextSize = 11
 	titleLbl.TextColor3 = Color3.fromRGB(255, 225, 115)
@@ -3257,13 +3298,15 @@ end
 -- ============================================================================
 -- EVENTS & LIFECYCLE
 -- ============================================================================
-local function stopAll()
+local function stopAll(preserveState)
 	STATE.Stopped = true
-	STATE.Enabled = false
 	local _, r = getCharRoot()
 	if r then setHoverStabilizer(r, false) end
 	restoreBossHitboxes()
-	savePersistentState()
+	if not preserveState then
+		STATE.Enabled = false
+		savePersistentState()
+	end
 	for _, conn in ipairs(STATE.Connections) do
 		pcall(function() conn:Disconnect() end)
 	end
