@@ -1,5 +1,5 @@
--- Zaibeocuto x Traianimeirl | Standalone Hydra Hop + Auto Fight + Auto Loot + Auto Store Fruit Sea 2 v3.6
--- Fast 10s Chest Timeout -> Hop Immediately (Prevents Infinite Re-Loot On Already-Claimed Chests) + Auto Store Fruit | Repo Hiphop
+-- Zaibeocuto x Traianimeirl | Standalone Hydra Hop + Auto Fight + Auto Loot + Auto Store Fruit Sea 2 v3.7
+-- Fix Auto Store Fruit: Support 'Collect' Button + Sibling Eat/Drop/Decline Detection + Touch Tap Fallback | Repo Hiphop
 local function _vn(s)
 	return (string.gsub(s, "~(%x%x)", function(h)
 		return string.char(tonumber(h, 16))
@@ -498,7 +498,10 @@ local function clickGuiButton(btn)
 		if pcall(replicatesignal, btn.MouseButton1Click) then
 			fired = true
 		end
-		pcall(replicatesignal, btn.Activated)
+		if pcall(replicatesignal, btn.Activated) then
+			fired = true
+		end
+		pcall(replicatesignal, btn.TouchTap)
 	end
 	if type(firesignal) == "function" then
 		if pcall(firesignal, btn.MouseButton1Click) then
@@ -507,10 +510,11 @@ local function clickGuiButton(btn)
 		if pcall(firesignal, btn.Activated) then
 			fired = true
 		end
+		pcall(firesignal, btn.TouchTap)
 		pcall(firesignal, btn.MouseButton1Down)
 		pcall(firesignal, btn.MouseButton1Up)
 	end
-	if not fired and VirtualInputManager then
+	if VirtualInputManager then
 		task.spawn(function()
 			local screenGui = btn:FindFirstAncestorOfClass("ScreenGui")
 			local inset = (screenGui and screenGui.IgnoreGuiInset) and Vector2.zero or GuiService:GetGuiInset()
@@ -532,6 +536,11 @@ local function clickGuiButton(btn)
 				VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 0)
 				task.wait(0.05)
 				VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 0)
+			end)
+			pcall(function()
+				VirtualInputManager:SendTouchEvent(0, 0, cx, cy)
+				task.wait(0.04)
+				VirtualInputManager:SendTouchEvent(0, 2, cx, cy)
 			end)
 			if hid and panel and panel.Parent then
 				panel.Visible = true
@@ -1647,6 +1656,29 @@ local function getGuiButtonLabelText(btn)
 	return string.lower(trimStr(table.concat(parts, " ")))
 end
 
+local function hasFruitActionSibling(btn)
+	-- Walk up 1..2 ancestors (handles wrappers like Frame > TextButton) to check if sibling buttons are Eat / Drop / Decline!
+	local cur = btn and btn.Parent
+	for _ = 1, 2 do
+		if not cur or cur:IsA("ScreenGui") or cur:IsA("PlayerGui") then
+			break
+		end
+		for _, sub in ipairs(cur:GetDescendants()) do
+			if sub ~= btn and (sub:IsA("TextButton") or sub:IsA("ImageButton")) and sub.Visible then
+				local st = getGuiButtonLabelText(sub) .. " " .. string.lower(sub.Name)
+				if string.find(st, "eat", 1, true)
+					or string.find(st, "drop", 1, true)
+					or string.find(st, "decline", 1, true)
+				then
+					return true
+				end
+			end
+		end
+		cur = cur.Parent
+	end
+	return false
+end
+
 local function findFruitPopupButton(mode)
 	local pGui = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
 	if not pGui then
@@ -1664,6 +1696,7 @@ local function findFruitPopupButton(mode)
 					if mode == "STORE" then
 						local isBad = string.find(comb, "eat", 1, true)
 							or string.find(comb, "drop", 1, true)
+							or string.find(comb, "decline", 1, true)
 							or string.find(comb, "cancel", 1, true)
 							or string.find(comb, "close", 1, true)
 							or string.find(comb, "buy", 1, true)
@@ -1676,44 +1709,37 @@ local function findFruitPopupButton(mode)
 							or string.find(comb, "gift", 1, true)
 							or string.find(comb, "trade", 1, true)
 						if not isBad then
-							local isStore = (txt == "store" or txt == "keep" or txt == "store fruit" or txt == "keep fruit")
+							local isStore = (txt == "collect" or txt == "store" or txt == "keep" or txt == "collect fruit" or txt == "store fruit" or txt == "keep fruit")
+								or string.find(txt, "collect", 1, true)
 								or string.find(txt, "store", 1, true)
 								or string.find(txt, "keep", 1, true)
-								or nLow == "store" or nLow == "keep" or nLow == "storebtn" or nLow == "keepbtn"
+								or nLow == "collect" or nLow == "store" or nLow == "keep"
+								or nLow == "collectbtn" or nLow == "storebtn" or nLow == "keepbtn"
 							if isStore then
-								local score = 10
-								if txt == "store" or txt == "keep" then score = score + 25 end
-								if string.find(sgLow, "fruit", 1, true) or string.find(sgLow, "eat", 1, true) or string.find(sgLow, "confirm", 1, true) then
-									score = score + 30
-								end
-								-- Check if sibling button is "Eat" or "Drop" (100% confirms this is the Fruit popup!)
-								local par = desc.Parent
-								if par then
-									for _, sib in ipairs(par:GetChildren()) do
-										if sib ~= desc and (sib:IsA("TextButton") or sib:IsA("ImageButton")) then
-											local st = getGuiButtonLabelText(sib) .. " " .. string.lower(sib.Name)
-											if string.find(st, "eat", 1, true) or string.find(st, "drop", 1, true) then
-												score = score + 100
-												break
-											end
-										end
+								local hasSibling = hasFruitActionSibling(desc)
+								-- Require either a Fruit/Eat/Confirm ScreenGui OR sibling Eat/Drop/Decline buttons so we never click unrelated "Collect" buttons (like daily/quest rewards)
+								local inFruitGui = string.find(sgLow, "fruit", 1, true) or string.find(sgLow, "eat", 1, true) or string.find(sgLow, "confirm", 1, true) or string.find(sgLow, "tool", 1, true)
+								if hasSibling or inFruitGui then
+									local score = 10
+									if txt == "collect" or txt == "store" or txt == "keep" then score = score + 30 end
+									if inFruitGui then score = score + 30 end
+									if hasSibling then score = score + 120 end
+									if score > bestScore then
+										bestScore = score
+										bestBtn = desc
 									end
-								end
-								if score > bestScore then
-									bestScore = score
-									bestBtn = desc
 								end
 							end
 						end
 					elseif mode == "CONFIRM" then
 						if string.find(sgLow, "fruit", 1, true) or string.find(sgLow, "eat", 1, true) or string.find(sgLow, "confirm", 1, true) then
-							if txt == "yes" or txt == "confirm" or txt == "accept" or txt == "ok" then
+							if txt == "yes" or txt == "confirm" or txt == "accept" or txt == "ok" or txt == "collect" then
 								return desc
 							end
 						end
 					elseif mode == "CANCEL" then
-						if string.find(sgLow, "fruit", 1, true) or string.find(sgLow, "eat", 1, true) then
-							if txt == "cancel" or txt == "close" or txt == "no" or txt == "x" then
+						if string.find(sgLow, "fruit", 1, true) or string.find(sgLow, "eat", 1, true) or hasFruitActionSibling(desc) then
+							if txt == "decline" or txt == "cancel" or txt == "close" or txt == "no" or txt == "x" then
 								return desc
 							end
 						end
@@ -1741,7 +1767,7 @@ local function trySafeStoreFruitRemotes(fruitName)
 	for _, cont in ipairs(containers) do
 		for _, obj in ipairs(cont:GetChildren()) do
 			local low = string.lower(obj.Name)
-			local isSafeStore = (string.find(low, "store", 1, true) or string.find(low, "keep", 1, true) or string.find(low, "save", 1, true))
+			local isSafeStore = (string.find(low, "collect", 1, true) or string.find(low, "store", 1, true) or string.find(low, "keep", 1, true) or string.find(low, "save", 1, true))
 				and string.find(low, "fruit", 1, true)
 				and not string.find(low, "eat", 1, true)
 				and not string.find(low, "drop", 1, true)
@@ -1789,28 +1815,29 @@ local function startAutoStoreFruitAsync(fruitTool)
 			trySafeStoreFruitRemotes(fruitName)
 			task.wait(0.30)
 
-			-- Step 2: If still in Backpack/Character, equip -> Activate -> click native Store/Keep button
+			-- Step 2: If still in Backpack/Character, equip -> Activate -> click native Collect/Store/Keep button
 			if isFruitStillInInventory(fruitTool) and char and hum and hum.Health > 0 then
 				pcall(function() hum:EquipTool(fruitTool) end)
-				task.wait(0.25)
+				task.wait(0.28)
 				if fruitTool.Parent == char then
 					pcall(fruitTool.Activate, fruitTool)
 					local clickedStore = false
-					local deadline = os.clock() + 1.8
+					local clicks = 0
+					local deadline = os.clock() + 2.2
 					while os.clock() < deadline and isFruitStillInInventory(fruitTool) and not STATE.Stopped do
 						local storeBtn = findFruitPopupButton("STORE")
-						if storeBtn then
+						if storeBtn and clicks < 2 then
 							clickGuiButton(storeBtn)
 							clickedStore = true
-							task.wait(0.35)
+							clicks = clicks + 1
+							task.wait(0.40)
 							local confBtn = findFruitPopupButton("CONFIRM")
 							if confBtn then
 								clickGuiButton(confBtn)
-								task.wait(0.30)
+								task.wait(0.35)
 							end
-							break
 						end
-						task.wait(0.12)
+						task.wait(0.15)
 					end
 					if clickedStore then
 						task.wait(0.45)
@@ -2648,7 +2675,7 @@ local function dumpSimpleValue(val, depth)
 end
 
 local function copyBrowserProbeLog()
-	local out = { "=== ZxT HYDRA HOP v3.6 REMOTE PROBE ===" }
+	local out = { "=== ZxT HYDRA HOP v3.7 REMOTE PROBE ===" }
 	local function add(s) table.insert(out, tostring(s)) end
 	add("PlaceId=" .. tostring(game.PlaceId) .. " | JobId=" .. tostring(game.JobId))
 	add("NowEpoch=" .. tostring(math.floor(getNowEpochSeconds())) .. " | Hydra=" .. tostring(STATE.HydraStatusText))
@@ -3469,7 +3496,7 @@ local function buildUI()
 	titleLbl.Size = UDim2.new(1, -68, 1, 0)
 	titleLbl.Position = UDim2.fromOffset(10, 0)
 	titleLbl.BackgroundTransparency = 1
-	titleLbl.Text = "ZxT HYDRA HOP v3.6 (MAX 10S)"
+	titleLbl.Text = "ZxT HYDRA HOP v3.7 (COLLECT)"
 	titleLbl.Font = Enum.Font.GothamBold
 	titleLbl.TextSize = 11
 	titleLbl.TextColor3 = Color3.fromRGB(255, 225, 115)
