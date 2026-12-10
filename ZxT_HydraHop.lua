@@ -1,5 +1,5 @@
--- Zaibeocuto x Traianimeirl | Standalone Hydra Hop + Auto Fight + Auto Loot + Auto Store Fruit Sea 2 v3.5
--- Built-In Auto Store Fruit To Inventory (Blocks Hop Until Stored + Anti-Eat/Drop Guard) + 5 Hydra Milestones (<24h) | Repo Hiphop
+-- Zaibeocuto x Traianimeirl | Standalone Hydra Hop + Auto Fight + Auto Loot + Auto Store Fruit Sea 2 v3.6
+-- Fast 10s Chest Timeout -> Hop Immediately (Prevents Infinite Re-Loot On Already-Claimed Chests) + Auto Store Fruit | Repo Hiphop
 local function _vn(s)
 	return (string.gsub(s, "~(%x%x)", function(h)
 		return string.char(tonumber(h, 16))
@@ -76,8 +76,8 @@ local CONFIG = {
 	PostHydraChestWaitSec = 45.0,             -- After LIVE Hydra dies, wait up to 45s for reward chest to spawn & loot
 	PostRewardHopDelaySec = 1.8,              -- Brief 1.8s pause after reward is confirmed before starting hop
 	ChestMinHoldSec = 0.85,                   -- Brief settle hold once EXP/Gem gain is detected
-	ChestConfirmWaitSec = 45.0,               -- Stay on live chest up to 45s until EXP or Gem strictly INCREASES
-	ChestMaxWaitSec = 50.0,                   -- Absolute safety ceiling if chest is bugged/unlootable
+	ChestConfirmWaitSec = 10.0,               -- Stay on chest max 10s; if no EXP/Gem gain after 10s -> hop immediately!
+	ChestMaxWaitSec = 12.0,                   -- Absolute safety ceiling (12s total incl. TP) -> hop immediately!
 	JoinPulseSec = 1.15,                      -- Relaxed 1.15s hop pulse so chests/bosses have time to open and never get skipped
 	FullServerRetryCount = 3,                 -- Retry each FULL server 3 times before moving to next (catches players leaving!)
 	FullRetryDelaySec = 0.75,                 -- 0.75s spacing between retries on a FULL server (avoids Roblox Flooded error)
@@ -2648,7 +2648,7 @@ local function dumpSimpleValue(val, depth)
 end
 
 local function copyBrowserProbeLog()
-	local out = { "=== ZxT HYDRA HOP v3.5 REMOTE PROBE ===" }
+	local out = { "=== ZxT HYDRA HOP v3.6 REMOTE PROBE ===" }
 	local function add(s) table.insert(out, tostring(s)) end
 	add("PlaceId=" .. tostring(game.PlaceId) .. " | JobId=" .. tostring(game.JobId))
 	add("NowEpoch=" .. tostring(math.floor(getNowEpochSeconds())) .. " | Hydra=" .. tostring(STATE.HydraStatusText))
@@ -2869,19 +2869,15 @@ local function stepMain(dt)
 		local elapsedTotal = now - STATE.ActiveChestStartedAt
 
 		if chestGone or elapsedTotal >= CONFIG.ChestMaxWaitSec then
+			markChestLooted(part)
+			STATE.ServerDoneLooting = true
+			STATE.SawHydraLiveThisServer = false
 			if expGemGained then
-				markChestLooted(part)
 				STATE.LootedThisServer = STATE.LootedThisServer + 1
 				STATE.TotalLooted = STATE.TotalLooted + 1
 				STATE.RewardConfirmedThisServer = true
-				STATE.ServerDoneLooting = true
-				STATE.SawHydraLiveThisServer = false
 				STATE.PostRewardHoldUntil = now + (CONFIG.PostRewardHopDelaySec or 1.8)
 				savePersistentState()
-			else
-				if part then
-					STATE.LootedParts[part] = true
-				end
 			end
 			STATE.ActiveChestPart = nil
 			STATE.ActiveChestCf = nil
@@ -2891,20 +2887,17 @@ local function stepMain(dt)
 				instantToCFrame(root, CFrame.new(root.Position.X, 45, root.Position.Z))
 			end
 			if STATE.Enabled then
+				STATE.Phase = "HOP_SCAN"
+				STATE.LastRemoteFetchAt = -10
+				STATE.LastBrowserScanAt = -10
 				if expGemGained then
-					STATE.Phase = "HOP_SCAN"
-					STATE.LastRemoteFetchAt = -10
-					STATE.LastBrowserScanAt = -10
 					STATE.Status = string.format(_vn("~C4~90~C3~A3 nh~E1~BA~ADn %s! Chu~E1~BA~A9n b~E1~BB~8B hop SV ti~E1~BA~BFp..."), gainReason)
 				else
-					STATE.Phase = "LOOT_CHECK"
-					STATE.LootCheckSince = now - math.max(0, CONFIG.EntryChestCheckSec - 3.0)
-					STATE.LastChestScanAt = -10
-					STATE.Status = _vn("R~C6~B0~C6~A1ng m~E1~BA~A5t/ch~C6~B0a t~C4~83ng EXP-Gem -> Soi l~E1~BA~A1i r~C6~B0~C6~A1ng kh~C3~A1c...")
+					STATE.Status = _vn("Qu~C3~A1 10s kh~C3~B4ng nh~E1~BA~ADn ~C4~91~C6~B0~E1~BB~A3c qu~C3~A0 / r~C6~B0~C6~A1ng m~E1~BA~A5t -> Hop SV ti~E1~BA~BFp lu~C3~B4n!")
 				end
 			else
 				STATE.Phase = "IDLE"
-				STATE.Status = expGemGained and string.format(_vn("~C4~90~C3~A3 nh~E1~BA~ADn %s t~E1~BB~AB r~C6~B0~C6~A1ng Hydra!"), gainReason) or _vn("Ch~C6~B0a th~E1~BA~A5y t~C4~83ng EXP/Gem -> Ti~E1~BA~BFp t~E1~BB~A5c canh r~C6~B0~C6~A1ng...")
+				STATE.Status = expGemGained and string.format(_vn("~C4~90~C3~A3 nh~E1~BA~ADn %s t~E1~BB~AB r~C6~B0~C6~A1ng Hydra!"), gainReason) or _vn("Qu~C3~A1 10s kh~C3~B4ng nh~E1~BA~B7t ~C4~91~C6~B0~E1~BB~A3c (r~C6~B0~C6~A1ng ~C4~91~C3~A3 m~E1~BB~9F/l~E1~BB~97i) -> B~E1~BB~8F qua!")
 			end
 			return
 		end
@@ -2953,17 +2946,16 @@ local function stepMain(dt)
 		local timedOut = (heldSec >= CONFIG.ChestConfirmWaitSec)
 
 		if rewardConfirmed or timedOut then
+			-- Mark the whole chest model & server done so we NEVER loop on an already-claimed chest!
+			markChestLooted(part)
+			STATE.ServerDoneLooting = true
+			STATE.SawHydraLiveThisServer = false
 			if rewardConfirmed then
-				markChestLooted(part)
 				STATE.LootedThisServer = STATE.LootedThisServer + 1
 				STATE.TotalLooted = STATE.TotalLooted + 1
 				STATE.RewardConfirmedThisServer = true
-				STATE.ServerDoneLooting = true
-				STATE.SawHydraLiveThisServer = false
 				STATE.PostRewardHoldUntil = now + (CONFIG.PostRewardHopDelaySec or 1.8)
 				savePersistentState()
-			else
-				STATE.LootedParts[part] = true
 			end
 			STATE.ActiveChestPart = nil
 			STATE.ActiveChestCf = nil
@@ -2973,20 +2965,17 @@ local function stepMain(dt)
 				instantToCFrame(root, CFrame.new(root.Position.X, 45, root.Position.Z))
 			end
 			if STATE.Enabled then
+				STATE.Phase = "HOP_SCAN"
+				STATE.LastRemoteFetchAt = -10
+				STATE.LastBrowserScanAt = -10
 				if rewardConfirmed then
-					STATE.Phase = "HOP_SCAN"
-					STATE.LastRemoteFetchAt = -10
-					STATE.LastBrowserScanAt = -10
 					STATE.Status = string.format(_vn("~C4~90~C3~A3 nh~E1~BA~ADn %s! Ngh~E1~BB~89 1.8s r~E1~BB~93i Hop SV ti~E1~BA~BFp..."), gainReason)
 				else
-					STATE.Phase = "LOOT_CHECK"
-					STATE.LootCheckSince = now - math.max(0, CONFIG.EntryChestCheckSec - 3.0)
-					STATE.LastChestScanAt = -10
-					STATE.Status = _vn("Ch~C6~B0a t~C4~83ng EXP/Gem sau 45s -> Ki~E1~BB~83m tra r~C6~B0~C6~A1ng kh~C3~A1c...")
+					STATE.Status = _vn("Qu~C3~A1 10s kh~C3~B4ng nh~E1~BA~B7t ~C4~91~C6~B0~E1~BB~A3c -> Hop SV ti~E1~BA~BFp lu~C3~B4n!")
 				end
 			else
 				STATE.Phase = "IDLE"
-				STATE.Status = rewardConfirmed and string.format(_vn("~C4~90~C3~A3 Auto nh~E1~BA~B7t (%s)! (Auto Hop: OFF)"), gainReason) or _vn("Ch~C6~B0a t~C4~83ng EXP/Gem -> Canh r~C6~B0~C6~A1ng ti~E1~BA~BFp...")
+				STATE.Status = rewardConfirmed and string.format(_vn("~C4~90~C3~A3 Auto nh~E1~BA~B7t (%s)! (Auto Hop: OFF)"), gainReason) or _vn("Qu~C3~A1 10s kh~C3~B4ng nh~E1~BA~B7t ~C4~91~C6~B0~E1~BB~A3c -> ~C4~90~C3~A3 b~E1~BB~8F qua r~C6~B0~C6~A1ng n~C3~A0y!")
 			end
 			return
 		end
@@ -3480,7 +3469,7 @@ local function buildUI()
 	titleLbl.Size = UDim2.new(1, -68, 1, 0)
 	titleLbl.Position = UDim2.fromOffset(10, 0)
 	titleLbl.BackgroundTransparency = 1
-	titleLbl.Text = "ZxT HYDRA HOP v3.5 (AUTO FRUIT)"
+	titleLbl.Text = "ZxT HYDRA HOP v3.6 (MAX 10S)"
 	titleLbl.Font = Enum.Font.GothamBold
 	titleLbl.TextSize = 11
 	titleLbl.TextColor3 = Color3.fromRGB(255, 225, 115)
