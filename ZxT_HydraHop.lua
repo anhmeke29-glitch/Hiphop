@@ -1,5 +1,5 @@
--- Zaibeocuto x Traianimeirl | Standalone Hydra Hop + Auto Fight + Auto Loot Sea 2 v3.0
--- STRICT EXP/GEM Increase Gate: NEVER Hop While Chest Exists Until EXP or Gem Actually Increases | Repo Hiphop
+-- Zaibeocuto x Traianimeirl | Standalone Hydra Hop + Auto Fight + Auto Loot Sea 2 v3.3
+-- Updated Milestones #4 (17:40-17:43) & #5 (22:00-22:03) + Full Server 3x Retry + Auto-Clear 2m30s + Strict EXP/Gem Gate | Repo Hiphop
 local function _vn(s)
 	return (string.gsub(s, "~(%x%x)", function(h)
 		return string.char(tonumber(h, 16))
@@ -53,9 +53,9 @@ local CONFIG = {
 	TimeWindows = {
 		{ MinSec = 4 * 3600 + 20 * 60,  MaxSec = 4 * 3600 + 23 * 60 + 59,  SpawnSec = 4 * 3600 + 20 * 60,  Label = "04:20-04:23" },
 		{ MinSec = 8 * 3600 + 45 * 60,  MaxSec = 8 * 3600 + 50 * 60 + 59,  SpawnSec = 8 * 3600 + 50 * 60,  Label = "08:45-08:50" },
-		{ MinSec = 13 * 3600 + 15 * 60, MaxSec = 13 * 3600 + 20 * 60 + 59, SpawnSec = 13 * 3600 + 20 * 60, Label = "13:15-13:20" },
-		{ MinSec = 17 * 3600 + 45 * 60, MaxSec = 17 * 3600 + 50 * 60 + 59, SpawnSec = 17 * 3600 + 50 * 60, Label = "17:45-17:50" },
-		{ MinSec = 22 * 3600 + 25 * 60, MaxSec = 22 * 3600 + 30 * 60 + 59, SpawnSec = 22 * 3600 + 30 * 60, Label = "22:25-22:30" },
+		{ MinSec = 13 * 3600 + 10 * 60, MaxSec = 13 * 3600 + 13 * 60 + 59, SpawnSec = 13 * 3600 + 10 * 60, Label = "13:10-13:13" },
+		{ MinSec = 17 * 3600 + 40 * 60, MaxSec = 17 * 3600 + 43 * 60 + 59, SpawnSec = 17 * 3600 + 40 * 60, Label = "17:40-17:43" },
+		{ MinSec = 22 * 3600 + 0 * 60,  MaxSec = 22 * 3600 + 3 * 60 + 59,  SpawnSec = 22 * 3600 + 0 * 60,  Label = "22:00-22:03" },
 	},
 	BossHoverHeight = 48,                        -- Safe hover height above boss
 	BossMinWaterClearance = 52,                  -- Strict clearance above sea surface for Devil Fruit users
@@ -70,7 +70,8 @@ local CONFIG = {
 	CacheScriptFile = "ZxT_HydraHop_Cache.lua",
 	AutoExecFolder = "autoexec",
 	AutoExecFile = "autoexec/ZxT_HydraHop_AutoRun.lua",
-	VisitedTTL = 900,                         -- Remember already-looted servers for 15 minutes
+	VisitedTTL = 150,                         -- Auto-expire visited servers after 2m30s
+	AutoClearVisitedSec = 150,                -- Fixed auto-clear visited server history every 2m30s (persisted across hops)
 	EntryChestCheckSec = 7.5,                 -- Relaxed 7.5s grace period on new server so islands/chests/BoardTemplate finish streaming
 	PostHydraChestWaitSec = 45.0,             -- After LIVE Hydra dies, wait up to 45s for reward chest to spawn & loot
 	PostRewardHopDelaySec = 1.8,              -- Brief 1.8s pause after reward is confirmed before starting hop
@@ -78,6 +79,8 @@ local CONFIG = {
 	ChestConfirmWaitSec = 45.0,               -- Stay on live chest up to 45s until EXP or Gem strictly INCREASES
 	ChestMaxWaitSec = 50.0,                   -- Absolute safety ceiling if chest is bugged/unlootable
 	JoinPulseSec = 1.15,                      -- Relaxed 1.15s hop pulse so chests/bosses have time to open and never get skipped
+	FullServerRetryCount = 3,                 -- Retry each FULL server 3 times before moving to next (catches players leaving!)
+	FullRetryDelaySec = 0.75,                 -- 0.75s spacing between retries on a FULL server (avoids Roblox Flooded error)
 	RemoteRefreshSec = 2.5,                   -- Auto-invoke GetServerLists:InvokeServer(page) every 2.5s
 	MaxRemotePages = 12,                      -- Scan pages 1..12 (auto-stops early when a page has 0 new servers)
 	PageDelaySec = 0.12,                      -- Tiny delay between page calls so remote is not throttled
@@ -147,8 +150,11 @@ local STATE = {
 	TotalLooted = 0,
 	TotalHops = 0,
 	VisitedJobs = {},
+	LastVisitedClearEpoch = os.time(),
 	CachedCandidates = {},
 	JoinCursor = 1,
+	FullRetryJobId = nil,
+	FullRetryAttempt = 0,
 	LastJoinPulseAt = -10,
 	LastScanTotal = 0,
 	LastScanMatched = 0,
@@ -348,6 +354,9 @@ local function applyLoadedStateTable(data)
 		STATE.VisitedJobs = data.VisitedJobs
 		pruneVisited()
 	end
+	if type(data.LastVisitedClearEpoch) == "number" and data.LastVisitedClearEpoch > 0 then
+		STATE.LastVisitedClearEpoch = math.floor(data.LastVisitedClearEpoch)
+	end
 	if data.TotalLooted ~= nil then
 		STATE.TotalLooted = tonumber(data.TotalLooted) or STATE.TotalLooted
 	end
@@ -385,6 +394,7 @@ local function savePersistentState()
 		TotalLooted = tonumber(STATE.TotalLooted) or 0,
 		TotalHops = tonumber(STATE.TotalHops) or 0,
 		VisitedJobs = cleanVisited,
+		LastVisitedClearEpoch = tonumber(STATE.LastVisitedClearEpoch) or os.time(),
 		SavedAt = os.time(),
 	}
 	env._ZxTHydraHopSavedState = payload
@@ -2241,7 +2251,7 @@ local function refreshServerListsAsync()
 	end)
 end
 
-local function fireJoinNonStop(cand, idx, total)
+local function fireJoinNonStop(cand, idx, total, retryNum, retryMax)
 	if not cand then
 		return false
 	end
@@ -2249,15 +2259,29 @@ local function fireJoinNonStop(cand, idx, total)
 	STATE.JoinTargetJobId = cand.JobId
 	STATE.JoinTargetTimeText = cand.Label or formatHMS(cand.UptimeSec)
 	STATE.TotalHops = STATE.TotalHops + 1
-	STATE.Status = string.format(
-		_vn("Join [%d/%d] (%s) %s (%d/%d)..."),
-		idx or 1,
-		total or 1,
-		cand.WinTag or "",
-		STATE.JoinTargetTimeText,
-		cand.Playing or 0,
-		cand.MaxPlayers or 12
-	)
+	if type(retryNum) == "number" and type(retryMax) == "number" and retryMax > 1 then
+		STATE.Status = string.format(
+			_vn("Join FULL [%d/%d] (Th~E1~BB~AD %d/%d) (%s) %s (%d/%d)..."),
+			idx or 1,
+			total or 1,
+			retryNum,
+			retryMax,
+			cand.WinTag or "",
+			STATE.JoinTargetTimeText,
+			cand.Playing or 0,
+			cand.MaxPlayers or 12
+		)
+	else
+		STATE.Status = string.format(
+			_vn("Join [%d/%d] (%s) %s (%d/%d)..."),
+			idx or 1,
+			total or 1,
+			cand.WinTag or "",
+			STATE.JoinTargetTimeText,
+			cand.Playing or 0,
+			cand.MaxPlayers or 12
+		)
+	end
 
 	-- Persist current server & arm auto-re-execute before firing teleport!
 	if not STATE.VisitedJobs[game.JobId] then
@@ -2321,7 +2345,7 @@ local function dumpSimpleValue(val, depth)
 end
 
 local function copyBrowserProbeLog()
-	local out = { "=== ZxT HYDRA HOP v3.0 REMOTE PROBE ===" }
+	local out = { "=== ZxT HYDRA HOP v3.3 REMOTE PROBE ===" }
 	local function add(s) table.insert(out, tostring(s)) end
 	add("PlaceId=" .. tostring(game.PlaceId) .. " | JobId=" .. tostring(game.JobId))
 	add("NowEpoch=" .. tostring(math.floor(getNowEpochSeconds())) .. " | Hydra=" .. tostring(STATE.HydraStatusText))
@@ -2400,6 +2424,8 @@ local function startCycle()
 	STATE.LastRemoteFetchAt = -10
 	STATE.FetchingRemote = false
 	STATE.CachedCandidates = {}
+	STATE.FullRetryJobId = nil
+	STATE.FullRetryAttempt = 0
 	STATE.ActiveChestPart = nil
 	STATE.ActiveChestCf = nil
 	STATE.ActiveChestArrivedAt = 0
@@ -2478,6 +2504,20 @@ local function stepMain(dt)
 			STATE.Ui.StatusLabel.TextColor3 = Color3.fromRGB(255, 230, 95)
 		else
 			STATE.Ui.StatusLabel.TextColor3 = Color3.fromRGB(175, 240, 200)
+		end
+
+		-- Fixed auto-clear visited server history every 2m30s (persists across server hops)
+		local nowEpoch = os.time()
+		local clearInterval = CONFIG.AutoClearVisitedSec or 150
+		if (nowEpoch - (STATE.LastVisitedClearEpoch or 0)) >= clearInterval then
+			table.clear(STATE.VisitedJobs)
+			STATE.JoinCursor = 1
+			STATE.LastVisitedClearEpoch = nowEpoch
+			savePersistentState()
+		end
+		if STATE.Ui.ResetVisBtn and STATE.Ui.ResetVisBtn.Parent then
+			local remClear = math.max(0, clearInterval - (nowEpoch - (STATE.LastVisitedClearEpoch or nowEpoch)))
+			STATE.Ui.ResetVisBtn.Text = string.format(_vn("T~E1~BB~B1 x~C3~B3a l~E1~BB~8Bch s~E1~BB~AD SV (2p30) | C~C3~B2n: %02d:%02d"), math.floor(remClear / 60), remClear % 60)
 		end
 	end
 
@@ -2891,12 +2931,50 @@ local function stepMain(dt)
 		if #cands > 0 then
 			if (now - STATE.LastJoinPulseAt) >= CONFIG.JoinPulseSec then
 				STATE.LastJoinPulseAt = now
-				if STATE.JoinCursor < 1 or STATE.JoinCursor > #cands then
-					STATE.JoinCursor = 1
-				end
+				-- If we are mid-retry on a FULL server, keep targeting that exact JobId if it is still in the list
 				local idx = STATE.JoinCursor
-				STATE.JoinCursor = (idx % #cands) + 1
-				fireJoinNonStop(cands[idx], idx, #cands)
+				if STATE.FullRetryJobId then
+					local foundIdx = nil
+					for i, c in ipairs(cands) do
+						if c.JobId == STATE.FullRetryJobId then
+							foundIdx = i
+							break
+						end
+					end
+					if foundIdx then
+						idx = foundIdx
+					else
+						STATE.FullRetryJobId = nil
+						STATE.FullRetryAttempt = 0
+					end
+				end
+				if idx < 1 or idx > #cands then
+					idx = 1
+				end
+				local cand = cands[idx]
+				local maxRetries = CONFIG.FullServerRetryCount or 3
+				if (cand.FreeSlots or 0) <= 0 and maxRetries > 1 then
+					if STATE.FullRetryJobId ~= cand.JobId then
+						STATE.FullRetryJobId = cand.JobId
+						STATE.FullRetryAttempt = 1
+					else
+						STATE.FullRetryAttempt = STATE.FullRetryAttempt + 1
+					end
+					local curTry = STATE.FullRetryAttempt
+					if curTry >= maxRetries then
+						STATE.FullRetryJobId = nil
+						STATE.FullRetryAttempt = 0
+						STATE.JoinCursor = (idx % #cands) + 1
+					else
+						STATE.JoinCursor = idx
+					end
+					fireJoinNonStop(cand, idx, #cands, curTry, maxRetries)
+				else
+					STATE.FullRetryJobId = nil
+					STATE.FullRetryAttempt = 0
+					STATE.JoinCursor = (idx % #cands) + 1
+					fireJoinNonStop(cand, idx, #cands, 1, 1)
+				end
 			end
 			return
 		end
@@ -3078,7 +3156,7 @@ local function buildUI()
 	titleLbl.Size = UDim2.new(1, -68, 1, 0)
 	titleLbl.Position = UDim2.fromOffset(10, 0)
 	titleLbl.BackgroundTransparency = 1
-	titleLbl.Text = "ZxT HYDRA HOP v3.0 (EXP/GEM)"
+	titleLbl.Text = "ZxT HYDRA HOP v3.3 (5 MOC CHUAN)"
 	titleLbl.Font = Enum.Font.GothamBold
 	titleLbl.TextSize = 11
 	titleLbl.TextColor3 = Color3.fromRGB(255, 225, 115)
@@ -3203,7 +3281,7 @@ local function buildUI()
 	resetVisBtn.Font = Enum.Font.Gotham
 	resetVisBtn.TextSize = 10
 	resetVisBtn.TextColor3 = Color3.fromRGB(210, 220, 235)
-	resetVisBtn.Text = _vn("X~C3~B3a l~E1~BB~8Bch s~E1~BB~AD SV ~C4~91~C3~A3 v~C3~A0o nh~E1~BA~B7t")
+	resetVisBtn.Text = _vn("T~E1~BB~B1 x~C3~B3a l~E1~BB~8Bch s~E1~BB~AD SV (2p30) | C~C3~B2n: 02:30")
 	Instance.new("UICorner", resetVisBtn).CornerRadius = UDim.new(0, 6)
 
 	hopHydraBtn.Activated:Connect(function()
@@ -3266,6 +3344,7 @@ local function buildUI()
 	resetVisBtn.Activated:Connect(function()
 		table.clear(STATE.VisitedJobs)
 		STATE.JoinCursor = 1
+		STATE.LastVisitedClearEpoch = os.time()
 		savePersistentState()
 		STATE.Status = _vn("~C4~90~C3~A3 x~C3~B3a l~E1~BB~8Bch s~E1~BB~AD SV ~C4~91~C3~A3 v~C3~A0o!")
 	end)
@@ -3294,6 +3373,7 @@ local function buildUI()
 		Panel = panel,
 		MiniBtn = miniBtn,
 		StatusLabel = statusLbl,
+		ResetVisBtn = resetVisBtn,
 		RefreshToggle = refreshToggleVisual,
 		LastStatusAt = 0,
 	}
@@ -3342,8 +3422,13 @@ table.insert(STATE.Connections, TeleportService.TeleportInitFailed:Connect(funct
 	if player ~= LocalPlayer or STATE.Stopped or not STATE.Enabled then
 		return
 	end
-	STATE.LastJoinPulseAt = -10
-	STATE.Status = string.format(_vn("B~C3~A1o %s -> V~E1~BA~ABn x~E1~BA~A3 Join ti~E1~BA~BFp..."), tostring(teleportResult and teleportResult.Name or "Full"))
+	local retryWait = CONFIG.FullRetryDelaySec or 0.75
+	STATE.LastJoinPulseAt = os.clock() - math.max(0, (CONFIG.JoinPulseSec or 1.15) - retryWait)
+	if STATE.FullRetryJobId and STATE.FullRetryAttempt > 0 then
+		STATE.Status = string.format(_vn("B~C3~A1o %s -> Th~E1~BB~AD Join l~E1~BA~A1i SV Full (%d/%d)..."), tostring(teleportResult and teleportResult.Name or "Full"), STATE.FullRetryAttempt, CONFIG.FullServerRetryCount or 3)
+	else
+		STATE.Status = string.format(_vn("B~C3~A1o %s -> V~E1~BA~ABn x~E1~BA~A3 Join ti~E1~BA~BFp..."), tostring(teleportResult and teleportResult.Name or "Full"))
+	end
 end))
 
 -- Strict EXP / Gem reward notification watcher (only triggers on explicit Gem or EXP gain text!)
