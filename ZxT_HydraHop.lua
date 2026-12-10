@@ -1,5 +1,5 @@
--- Zaibeocuto x Traianimeirl | Standalone Hydra Hop + Auto Fight + Auto Loot + Auto Store Fruit Sea 2 v3.8
--- Fast 1-Shot Auto Store Fruit (No Re-Equip Loop, Instant Exit Once Stored, Zero Hop Delay) | Repo Hiphop
+-- Zaibeocuto x Traianimeirl | Standalone Hydra Hop + Auto Fight + Auto Loot + Auto Store Fruit Sea 2 v4.0
+-- Fixed Fast 0.5s Full-Server Retry Delay + Adjustable Retry Count Only (1-10x) | Repo Hiphop
 local function _vn(s)
 	return (string.gsub(s, "~(%x%x)", function(h)
 		return string.char(tonumber(h, 16))
@@ -79,8 +79,9 @@ local CONFIG = {
 	ChestConfirmWaitSec = 10.0,               -- Stay on chest max 10s; if no EXP/Gem gain after 10s -> hop immediately!
 	ChestMaxWaitSec = 12.0,                   -- Absolute safety ceiling (12s total incl. TP) -> hop immediately!
 	JoinPulseSec = 1.15,                      -- Relaxed 1.15s hop pulse so chests/bosses have time to open and never get skipped
-	FullServerRetryCount = 3,                 -- Retry each FULL server 3 times before moving to next (catches players leaving!)
-	FullRetryDelaySec = 0.75,                 -- 0.75s spacing between retries on a FULL server (avoids Roblox Flooded error)
+	FullServerRetryCount = 3,                 -- Default retry count per FULL server (adjustable 1..10 in UI)
+	FullRetryDelaySec = 0.50,                 -- Fixed fast 0.5s retry spacing on FULL servers
+	FloodedCooldownSec = 2.5,                 -- Auto-backoff if Roblox returns TeleportResult.Flooded
 	RemoteRefreshSec = 2.5,                   -- Auto-invoke GetServerLists:InvokeServer(page) every 2.5s
 	MaxRemotePages = 12,                      -- Scan pages 1..12 (auto-stops early when a page has 0 new servers)
 	PageDelaySec = 0.12,                      -- Tiny delay between page calls so remote is not throttled
@@ -160,9 +161,11 @@ local STATE = {
 	LastVisitedClearEpoch = os.time(),
 	CachedCandidates = {},
 	JoinCursor = 1,
+	FullRetryCount = 3,
 	FullRetryJobId = nil,
 	FullRetryAttempt = 0,
 	LastJoinPulseAt = -10,
+	NextJoinAt = 0,
 	LastScanTotal = 0,
 	LastScanMatched = 0,
 	LastScanSkipped = 0,
@@ -253,7 +256,7 @@ local function buildAutoReloadPayload()
 		.. 'repeat task.wait(0.25) until game:IsLoaded(); task.wait(2.0); '
 		.. 'local g=(type(getgenv)=="function" and getgenv()) or _G; '
 		.. 'if g._ZxTHydraHopJob==game.JobId then return end; '
-		.. 'g._ZxTHydraHopCarry={Enabled=%s,HoldOnHydraLive=%s,AutoLootChest=%s,AutoFightBoss=%s,AutoStoreFruit=%s}; '
+		.. 'g._ZxTHydraHopCarry={Enabled=%s,HoldOnHydraLive=%s,AutoLootChest=%s,AutoFightBoss=%s,AutoStoreFruit=%s,FullRetryCount=%d}; '
 		.. 'local url=%q; local cf=%q; '
 		.. 'for i=1,5 do '
 		.. 'local ok,body=pcall(function() return game:HttpGet(url.."?hop="..tostring(os.time()).."_"..i) end); '
@@ -273,6 +276,7 @@ local function buildAutoReloadPayload()
 		tostring(STATE.AutoLootChest == true),
 		tostring(STATE.AutoFightBoss == true),
 		tostring(STATE.AutoStoreFruit == true),
+		math.clamp(math.floor(tonumber(STATE.FullRetryCount) or CONFIG.FullServerRetryCount or 3), 1, 10),
 		CONFIG.ReloadUrl,
 		CONFIG.CacheScriptFile
 	)
@@ -386,6 +390,9 @@ local function applyLoadedStateTable(data)
 	if data.AutoStoreFruit ~= nil then
 		STATE.AutoStoreFruit = (data.AutoStoreFruit == true)
 	end
+	if tonumber(data.FullRetryCount) then
+		STATE.FullRetryCount = math.clamp(math.floor(tonumber(data.FullRetryCount)), 1, 10)
+	end
 	return true
 end
 
@@ -403,6 +410,7 @@ local function savePersistentState()
 		AutoLootChest = STATE.AutoLootChest == true,
 		AutoFightBoss = STATE.AutoFightBoss == true,
 		AutoStoreFruit = STATE.AutoStoreFruit == true,
+		FullRetryCount = math.clamp(math.floor(tonumber(STATE.FullRetryCount) or CONFIG.FullServerRetryCount or 3), 1, 10),
 		TotalLooted = tonumber(STATE.TotalLooted) or 0,
 		TotalHops = tonumber(STATE.TotalHops) or 0,
 		VisitedJobs = cleanVisited,
@@ -2687,7 +2695,7 @@ local function dumpSimpleValue(val, depth)
 end
 
 local function copyBrowserProbeLog()
-	local out = { "=== ZxT HYDRA HOP v3.8 REMOTE PROBE ===" }
+	local out = { "=== ZxT HYDRA HOP v4.0 REMOTE PROBE ===" }
 	local function add(s) table.insert(out, tostring(s)) end
 	add("PlaceId=" .. tostring(game.PlaceId) .. " | JobId=" .. tostring(game.JobId))
 	add("NowEpoch=" .. tostring(math.floor(getNowEpochSeconds())) .. " | Hydra=" .. tostring(STATE.HydraStatusText))
@@ -2768,6 +2776,7 @@ local function startCycle()
 	STATE.CachedCandidates = {}
 	STATE.FullRetryJobId = nil
 	STATE.FullRetryAttempt = 0
+	STATE.NextJoinAt = 0
 	STATE.ActiveChestPart = nil
 	STATE.ActiveChestCf = nil
 	STATE.ActiveChestArrivedAt = 0
@@ -3285,7 +3294,7 @@ local function stepMain(dt)
 
 		local cands = STATE.CachedCandidates
 		if #cands > 0 then
-			if (now - STATE.LastJoinPulseAt) >= CONFIG.JoinPulseSec then
+			if now >= (STATE.NextJoinAt or 0) then
 				STATE.LastJoinPulseAt = now
 				-- If we are mid-retry on a FULL server, keep targeting that exact JobId if it is still in the list
 				local idx = STATE.JoinCursor
@@ -3308,7 +3317,8 @@ local function stepMain(dt)
 					idx = 1
 				end
 				local cand = cands[idx]
-				local maxRetries = CONFIG.FullServerRetryCount or 3
+				local maxRetries = math.clamp(math.floor(tonumber(STATE.FullRetryCount) or CONFIG.FullServerRetryCount or 3), 1, 10)
+				local retryDelay = CONFIG.FullRetryDelaySec or 0.50
 				if (cand.FreeSlots or 0) <= 0 and maxRetries > 1 then
 					if STATE.FullRetryJobId ~= cand.JobId then
 						STATE.FullRetryJobId = cand.JobId
@@ -3324,11 +3334,13 @@ local function stepMain(dt)
 					else
 						STATE.JoinCursor = idx
 					end
+					STATE.NextJoinAt = now + retryDelay
 					fireJoinNonStop(cand, idx, #cands, curTry, maxRetries)
 				else
 					STATE.FullRetryJobId = nil
 					STATE.FullRetryAttempt = 0
 					STATE.JoinCursor = (idx % #cands) + 1
+					STATE.NextJoinAt = now + (CONFIG.JoinPulseSec or 1.15)
 					fireJoinNonStop(cand, idx, #cands, 1, 1)
 				end
 			end
@@ -3496,7 +3508,7 @@ local function buildUI()
 	-- Main compact panel
 	local panel = Instance.new("Frame")
 	panel.Name = "MainPanel"
-	panel.Size = UDim2.fromOffset(304, 288)
+	panel.Size = UDim2.fromOffset(304, 316)
 	panel.Position = UDim2.new(0, 14, 0.20, 0)
 	panel.BackgroundColor3 = Color3.fromRGB(15, 17, 24)
 	panel.Parent = gui
@@ -3512,7 +3524,7 @@ local function buildUI()
 	titleLbl.Size = UDim2.new(1, -68, 1, 0)
 	titleLbl.Position = UDim2.fromOffset(10, 0)
 	titleLbl.BackgroundTransparency = 1
-	titleLbl.Text = "ZxT HYDRA HOP v3.8 (FAST FRUIT)"
+	titleLbl.Text = "ZxT HYDRA HOP v4.0 (RETRY 0.5S)"
 	titleLbl.Font = Enum.Font.GothamBold
 	titleLbl.TextSize = 11
 	titleLbl.TextColor3 = Color3.fromRGB(255, 225, 115)
@@ -3635,9 +3647,63 @@ local function buildUI()
 	end
 	refreshToggleVisual()
 
+	-- Row 5: Adjustable Full Server Retry Count ONLY (1..10x) | Fixed 0.5s Fast Retry Spacing
+	local retryBox = Instance.new("Frame", panel)
+	retryBox.Size = UDim2.new(1, -16, 0, 24)
+	retryBox.Position = UDim2.fromOffset(8, 254)
+	retryBox.BackgroundColor3 = Color3.fromRGB(28, 32, 44)
+	Instance.new("UICorner", retryBox).CornerRadius = UDim.new(0, 6)
+
+	local retryMinusBtn = Instance.new("TextButton", retryBox)
+	retryMinusBtn.Size = UDim2.fromOffset(30, 20)
+	retryMinusBtn.Position = UDim2.fromOffset(2, 2)
+	retryMinusBtn.BackgroundColor3 = Color3.fromRGB(52, 58, 76)
+	retryMinusBtn.Font = Enum.Font.GothamBold
+	retryMinusBtn.TextSize = 13
+	retryMinusBtn.TextColor3 = Color3.new(1, 1, 1)
+	retryMinusBtn.Text = "-"
+	Instance.new("UICorner", retryMinusBtn).CornerRadius = UDim.new(0, 5)
+
+	local retryPlusBtn = Instance.new("TextButton", retryBox)
+	retryPlusBtn.Size = UDim2.fromOffset(30, 20)
+	retryPlusBtn.Position = UDim2.new(1, -32, 0, 2)
+	retryPlusBtn.BackgroundColor3 = Color3.fromRGB(52, 58, 76)
+	retryPlusBtn.Font = Enum.Font.GothamBold
+	retryPlusBtn.TextSize = 13
+	retryPlusBtn.TextColor3 = Color3.new(1, 1, 1)
+	retryPlusBtn.Text = "+"
+	Instance.new("UICorner", retryPlusBtn).CornerRadius = UDim.new(0, 5)
+
+	local retryLbl = Instance.new("TextLabel", retryBox)
+	retryLbl.Size = UDim2.new(1, -68, 1, 0)
+	retryLbl.Position = UDim2.fromOffset(34, 0)
+	retryLbl.BackgroundTransparency = 1
+	retryLbl.Font = Enum.Font.GothamBold
+	retryLbl.TextSize = 10
+	retryLbl.TextColor3 = Color3.fromRGB(220, 235, 255)
+
+	local function refreshRetryVisual()
+		local cnt = math.clamp(math.floor(tonumber(STATE.FullRetryCount) or CONFIG.FullServerRetryCount or 3), 1, 10)
+		retryLbl.Text = string.format(_vn("Th~E1~BB~AD Join l~E1~BA~A1i SV Full: %dx (C~E1~BB~91 ~C4~91~E1~BB~8Bnh 0.5s)"), cnt)
+	end
+	refreshRetryVisual()
+
+	retryMinusBtn.Activated:Connect(function()
+		STATE.FullRetryCount = math.clamp((tonumber(STATE.FullRetryCount) or 3) - 1, 1, 10)
+		STATE.FullRetryAttempt = 0
+		savePersistentState()
+		refreshRetryVisual()
+	end)
+
+	retryPlusBtn.Activated:Connect(function()
+		STATE.FullRetryCount = math.clamp((tonumber(STATE.FullRetryCount) or 3) + 1, 1, 10)
+		savePersistentState()
+		refreshRetryVisual()
+	end)
+
 	local probeBtn = Instance.new("TextButton", panel)
 	probeBtn.Size = UDim2.new(0.32, -8, 0, 24)
-	probeBtn.Position = UDim2.fromOffset(8, 256)
+	probeBtn.Position = UDim2.fromOffset(8, 284)
 	probeBtn.BackgroundColor3 = Color3.fromRGB(70, 62, 118)
 	probeBtn.Font = Enum.Font.GothamBold
 	probeBtn.TextSize = 10
@@ -3647,7 +3713,7 @@ local function buildUI()
 
 	local resetVisBtn = Instance.new("TextButton", panel)
 	resetVisBtn.Size = UDim2.new(0.68, -14, 0, 24)
-	resetVisBtn.Position = UDim2.new(0.32, 6, 0, 256)
+	resetVisBtn.Position = UDim2.new(0.32, 6, 0, 284)
 	resetVisBtn.BackgroundColor3 = Color3.fromRGB(40, 44, 58)
 	resetVisBtn.Font = Enum.Font.Gotham
 	resetVisBtn.TextSize = 10
@@ -3811,12 +3877,20 @@ table.insert(STATE.Connections, TeleportService.TeleportInitFailed:Connect(funct
 	if player ~= LocalPlayer or STATE.Stopped or not STATE.Enabled then
 		return
 	end
-	local retryWait = CONFIG.FullRetryDelaySec or 0.75
-	STATE.LastJoinPulseAt = os.clock() - math.max(0, (CONFIG.JoinPulseSec or 1.15) - retryWait)
+	local retryWait = CONFIG.FullRetryDelaySec or 0.50
+	local maxRetries = math.clamp(math.floor(tonumber(STATE.FullRetryCount) or CONFIG.FullServerRetryCount or 3), 1, 10)
+	local resName = tostring(teleportResult and teleportResult.Name or "Full")
+	if teleportResult == Enum.TeleportResult.Flooded or string.find(string.lower(resName), "flood", 1, true) then
+		local cool = math.max(CONFIG.FloodedCooldownSec or 3.5, retryWait + 1.5)
+		STATE.NextJoinAt = os.clock() + cool
+		STATE.Status = string.format(_vn("B~C3~A1o Flooded (Spam) -> T~E1~BB~B1 ngh~E1~BB~89 %.1fs r~E1~BB~93i Join ti~E1~BA~BFp..."), cool)
+		return
+	end
+	STATE.NextJoinAt = os.clock() + retryWait
 	if STATE.FullRetryJobId and STATE.FullRetryAttempt > 0 then
-		STATE.Status = string.format(_vn("B~C3~A1o %s -> Th~E1~BB~AD Join l~E1~BA~A1i SV Full (%d/%d)..."), tostring(teleportResult and teleportResult.Name or "Full"), STATE.FullRetryAttempt, CONFIG.FullServerRetryCount or 3)
+		STATE.Status = string.format(_vn("B~C3~A1o %s -> Ch~E1~BB~9D %.1fs th~E1~BB~AD l~E1~BA~A1i SV Full (%d/%d)..."), resName, retryWait, STATE.FullRetryAttempt, maxRetries)
 	else
-		STATE.Status = string.format(_vn("B~C3~A1o %s -> V~E1~BA~ABn x~E1~BA~A3 Join ti~E1~BA~BFp..."), tostring(teleportResult and teleportResult.Name or "Full"))
+		STATE.Status = string.format(_vn("B~C3~A1o %s -> Ch~E1~BB~9D %.1fs Join ti~E1~BA~BFp..."), resName, retryWait)
 	end
 end))
 
