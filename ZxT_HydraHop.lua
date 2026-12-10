@@ -1,5 +1,5 @@
--- Zaibeocuto x Traianimeirl | Standalone Hydra Hop + Auto Fight + Auto Loot Sea 2 v3.3
--- Updated Milestones #4 (17:40-17:43) & #5 (22:00-22:03) + Full Server 3x Retry + Auto-Clear 2m30s + Strict EXP/Gem Gate | Repo Hiphop
+-- Zaibeocuto x Traianimeirl | Standalone Hydra Hop + Auto Fight + Auto Loot + Auto Store Fruit Sea 2 v3.5
+-- Built-In Auto Store Fruit To Inventory (Blocks Hop Until Stored + Anti-Eat/Drop Guard) + 5 Hydra Milestones (<24h) | Repo Hiphop
 local function _vn(s)
 	return (string.gsub(s, "~(%x%x)", function(h)
 		return string.char(tonumber(h, 16))
@@ -54,7 +54,7 @@ local CONFIG = {
 		{ MinSec = 4 * 3600 + 20 * 60,  MaxSec = 4 * 3600 + 23 * 60 + 59,  SpawnSec = 4 * 3600 + 20 * 60,  Label = "04:20-04:23" },
 		{ MinSec = 8 * 3600 + 45 * 60,  MaxSec = 8 * 3600 + 50 * 60 + 59,  SpawnSec = 8 * 3600 + 50 * 60,  Label = "08:45-08:50" },
 		{ MinSec = 13 * 3600 + 10 * 60, MaxSec = 13 * 3600 + 13 * 60 + 59, SpawnSec = 13 * 3600 + 10 * 60, Label = "13:10-13:13" },
-		{ MinSec = 17 * 3600 + 40 * 60, MaxSec = 17 * 3600 + 43 * 60 + 59, SpawnSec = 17 * 3600 + 40 * 60, Label = "17:40-17:43" },
+		{ MinSec = 17 * 3600 + 37 * 60, MaxSec = 17 * 3600 + 40 * 60 + 59, SpawnSec = 17 * 3600 + 37 * 60, Label = "17:37-17:40" },
 		{ MinSec = 22 * 3600 + 0 * 60,  MaxSec = 22 * 3600 + 3 * 60 + 59,  SpawnSec = 22 * 3600 + 0 * 60,  Label = "22:00-22:03" },
 	},
 	BossHoverHeight = 48,                        -- Safe hover height above boss
@@ -99,7 +99,13 @@ local STATE = {
 	Enabled = false,
 	HoldOnHydraLive = true, -- Default ON: NEVER hop while Boss is LIVE; wait until chest is looted & reward received!
 	AutoLootChest = true,   -- Default ON: Continuously auto-loot Boss chests (even when Auto Hop is OFF!)
-	AutoFightBoss = false,  -- Toggle: Teleport above Hydra / Sea King & auto-attack (M1 + Z/X/C/V + Anti-Water)
+	AutoFightBoss = false,  -- Toggle: Teleport above Hydra & auto-attack (M1 + Z/X/C/V + Anti-Water)
+	AutoStoreFruit = true,  -- Default ON: Auto-store received Devil Fruit into inventory before hopping!
+	StoringFruit = false,
+	LastFruitScanAt = -10,
+	TotalFruitsStored = 0,
+	SkippedFruitTools = setmetatable({}, { __mode = "k" }),
+	FruitRetryCounts = setmetatable({}, { __mode = "k" }),
 	Stopped = false,
 	Phase = "IDLE", -- "IDLE" | "LOOT_CHECK" | "WAIT_HYDRA_LIVE" | "POST_HYDRA_WAIT" | "LOOTING" | "HOP_SCAN"
 	Status = _vn("S~E1~BA~B5n s~C3~A0ng | 5 m~E1~BB~91c Hydra (+5p) | G~E1~BA~B7p Boss LIVE gi~E1~BB~AF SV"),
@@ -246,7 +252,7 @@ local function buildAutoReloadPayload()
 		.. 'repeat task.wait(0.25) until game:IsLoaded(); task.wait(2.0); '
 		.. 'local g=(type(getgenv)=="function" and getgenv()) or _G; '
 		.. 'if g._ZxTHydraHopJob==game.JobId then return end; '
-		.. 'g._ZxTHydraHopCarry={Enabled=%s,HoldOnHydraLive=%s,AutoLootChest=%s,AutoFightBoss=%s}; '
+		.. 'g._ZxTHydraHopCarry={Enabled=%s,HoldOnHydraLive=%s,AutoLootChest=%s,AutoFightBoss=%s,AutoStoreFruit=%s}; '
 		.. 'local url=%q; local cf=%q; '
 		.. 'for i=1,5 do '
 		.. 'local ok,body=pcall(function() return game:HttpGet(url.."?hop="..tostring(os.time()).."_"..i) end); '
@@ -265,6 +271,7 @@ local function buildAutoReloadPayload()
 		tostring(STATE.HoldOnHydraLive == true),
 		tostring(STATE.AutoLootChest == true),
 		tostring(STATE.AutoFightBoss == true),
+		tostring(STATE.AutoStoreFruit == true),
 		CONFIG.ReloadUrl,
 		CONFIG.CacheScriptFile
 	)
@@ -375,6 +382,9 @@ local function applyLoadedStateTable(data)
 	if data.AutoFightBoss ~= nil then
 		STATE.AutoFightBoss = (data.AutoFightBoss == true)
 	end
+	if data.AutoStoreFruit ~= nil then
+		STATE.AutoStoreFruit = (data.AutoStoreFruit == true)
+	end
 	return true
 end
 
@@ -391,6 +401,7 @@ local function savePersistentState()
 		HoldOnHydraLive = STATE.HoldOnHydraLive == true,
 		AutoLootChest = STATE.AutoLootChest == true,
 		AutoFightBoss = STATE.AutoFightBoss == true,
+		AutoStoreFruit = STATE.AutoStoreFruit == true,
 		TotalLooted = tonumber(STATE.TotalLooted) or 0,
 		TotalHops = tonumber(STATE.TotalHops) or 0,
 		VisitedJobs = cleanVisited,
@@ -1544,6 +1555,298 @@ local function findHydraLiveChest(character, refPos)
 end
 
 -- ============================================================================
+-- MODULE 2.5: AUTO STORE DEVIL FRUIT TO INVENTORY (Safe Remote + Native Store UI)
+-- ============================================================================
+local FRUIT_TOOL_EXCLUDE = {
+	"fruitbag", "fruitnotifier", "fruitradar", "fruitfinder",
+	"fruitstorage", "fruittracker", "fruitcompass", "fruitslot",
+}
+
+local function isPhysicalFruitTool(tool)
+	if not tool or not tool.Parent or not tool:IsA("Tool") then
+		return false
+	end
+	if STATE.SkippedFruitTools[tool] then
+		return false
+	end
+	local rawName = trimStr(tool.Name)
+	local low = string.lower(rawName)
+	local norm = normalizeKey(rawName)
+	if norm == "" then
+		return false
+	end
+	for _, ex in ipairs(FRUIT_TOOL_EXCLUDE) do
+		if string.find(norm, ex, 1, true) then
+			return false
+		end
+	end
+	-- Exclude player's equipped Devil Fruit combat moveset tool (e.g., "Dragon", "Light", "Magma" without "Fruit")
+	local ps = LocalPlayer and LocalPlayer:FindFirstChild("PlayerStats")
+	local dfVal = ps and ps:FindFirstChild("DFName")
+	if dfVal and dfVal:IsA("StringValue") and dfVal.Value ~= "" then
+		local dfNorm = normalizeKey(dfVal.Value)
+		if dfNorm ~= "" and norm == dfNorm and not string.find(low, "fruit", 1, true) then
+			return false
+		end
+	end
+	local tType = string.lower(tostring(tool:GetAttribute("ToolType") or tool:GetAttribute("Type") or tool:GetAttribute("Category") or ""))
+	if string.find(tType, "sword", 1, true) or string.find(tType, "fighting", 1, true) or string.find(tType, "melee", 1, true) or string.find(tType, "gun", 1, true) then
+		return false
+	end
+	-- Physical fruits in King Legacy contain "fruit" in name (e.g. "Dragon Fruit", "Light Fruit", "Bomb Fruit") or FruitItem attribute
+	if string.find(low, "fruit", 1, true) or string.find(tType, "fruititem", 1, true) or tool:GetAttribute("IsFruit") == true then
+		return true
+	end
+	return false
+end
+
+local function findStorableFruitTool()
+	local char = LocalPlayer and LocalPlayer.Character
+	if char then
+		for _, item in ipairs(char:GetChildren()) do
+			if isPhysicalFruitTool(item) then
+				return item
+			end
+		end
+	end
+	local bp = LocalPlayer and LocalPlayer:FindFirstChild("Backpack")
+	if bp then
+		for _, item in ipairs(bp:GetChildren()) do
+			if isPhysicalFruitTool(item) then
+				return item
+			end
+		end
+	end
+	return nil
+end
+
+local function isGuiAncestryVisible(obj)
+	local cur = obj
+	while cur do
+		if cur:IsA("ScreenGui") then
+			return cur.Enabled
+		end
+		if cur:IsA("GuiObject") and not cur.Visible then
+			return false
+		end
+		cur = cur.Parent
+	end
+	return false
+end
+
+local function getGuiButtonLabelText(btn)
+	local parts = {}
+	if btn:IsA("TextButton") and type(btn.Text) == "string" and btn.Text ~= "" then
+		table.insert(parts, stripRichTags(btn.Text))
+	end
+	for _, sub in ipairs(btn:GetDescendants()) do
+		if sub:IsA("TextLabel") and type(sub.Text) == "string" and sub.Text ~= "" then
+			table.insert(parts, stripRichTags(sub.Text))
+		end
+	end
+	return string.lower(trimStr(table.concat(parts, " ")))
+end
+
+local function findFruitPopupButton(mode)
+	local pGui = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
+	if not pGui then
+		return nil
+	end
+	local bestBtn, bestScore = nil, -1
+	for _, sg in ipairs(pGui:GetChildren()) do
+		if sg:IsA("ScreenGui") and sg.Enabled and sg.Name ~= GUI_NAME then
+			local sgLow = string.lower(sg.Name)
+			for _, desc in ipairs(sg:GetDescendants()) do
+				if (desc:IsA("TextButton") or desc:IsA("ImageButton")) and desc.Visible and isGuiAncestryVisible(desc) then
+					local txt = getGuiButtonLabelText(desc)
+					local nLow = string.lower(desc.Name)
+					local comb = txt .. " " .. nLow
+					if mode == "STORE" then
+						local isBad = string.find(comb, "eat", 1, true)
+							or string.find(comb, "drop", 1, true)
+							or string.find(comb, "cancel", 1, true)
+							or string.find(comb, "close", 1, true)
+							or string.find(comb, "buy", 1, true)
+							or string.find(comb, "shop", 1, true)
+							or string.find(comb, "robux", 1, true)
+							or string.find(comb, "gamepass", 1, true)
+							or string.find(comb, "unstore", 1, true)
+							or string.find(comb, "take", 1, true)
+							or string.find(comb, "withdraw", 1, true)
+							or string.find(comb, "gift", 1, true)
+							or string.find(comb, "trade", 1, true)
+						if not isBad then
+							local isStore = (txt == "store" or txt == "keep" or txt == "store fruit" or txt == "keep fruit")
+								or string.find(txt, "store", 1, true)
+								or string.find(txt, "keep", 1, true)
+								or nLow == "store" or nLow == "keep" or nLow == "storebtn" or nLow == "keepbtn"
+							if isStore then
+								local score = 10
+								if txt == "store" or txt == "keep" then score = score + 25 end
+								if string.find(sgLow, "fruit", 1, true) or string.find(sgLow, "eat", 1, true) or string.find(sgLow, "confirm", 1, true) then
+									score = score + 30
+								end
+								-- Check if sibling button is "Eat" or "Drop" (100% confirms this is the Fruit popup!)
+								local par = desc.Parent
+								if par then
+									for _, sib in ipairs(par:GetChildren()) do
+										if sib ~= desc and (sib:IsA("TextButton") or sib:IsA("ImageButton")) then
+											local st = getGuiButtonLabelText(sib) .. " " .. string.lower(sib.Name)
+											if string.find(st, "eat", 1, true) or string.find(st, "drop", 1, true) then
+												score = score + 100
+												break
+											end
+										end
+									end
+								end
+								if score > bestScore then
+									bestScore = score
+									bestBtn = desc
+								end
+							end
+						end
+					elseif mode == "CONFIRM" then
+						if string.find(sgLow, "fruit", 1, true) or string.find(sgLow, "eat", 1, true) or string.find(sgLow, "confirm", 1, true) then
+							if txt == "yes" or txt == "confirm" or txt == "accept" or txt == "ok" then
+								return desc
+							end
+						end
+					elseif mode == "CANCEL" then
+						if string.find(sgLow, "fruit", 1, true) or string.find(sgLow, "eat", 1, true) then
+							if txt == "cancel" or txt == "close" or txt == "no" or txt == "x" then
+								return desc
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	return bestBtn
+end
+
+local function trySafeStoreFruitRemotes(fruitName)
+	local chest = ReplicatedStorage:FindFirstChild("Chest")
+	if not chest then
+		return
+	end
+	local containers = {}
+	local rems = chest:FindFirstChild("Remotes")
+	if rems then
+		local funcs = rems:FindFirstChild("Functions")
+		local evs = rems:FindFirstChild("Events")
+		if funcs then table.insert(containers, funcs) end
+		if evs then table.insert(containers, evs) end
+	end
+	for _, cont in ipairs(containers) do
+		for _, obj in ipairs(cont:GetChildren()) do
+			local low = string.lower(obj.Name)
+			local isSafeStore = (string.find(low, "store", 1, true) or string.find(low, "keep", 1, true) or string.find(low, "save", 1, true))
+				and string.find(low, "fruit", 1, true)
+				and not string.find(low, "eat", 1, true)
+				and not string.find(low, "drop", 1, true)
+				and not string.find(low, "unstore", 1, true)
+			if isSafeStore then
+				if obj:IsA("RemoteFunction") then
+					pcall(obj.InvokeServer, obj, fruitName)
+				elseif obj:IsA("RemoteEvent") then
+					pcall(obj.FireServer, obj, fruitName)
+				end
+			end
+		end
+	end
+end
+
+local function isFruitStillInInventory(tool)
+	if not tool or not tool.Parent then
+		return false
+	end
+	local bp = LocalPlayer and LocalPlayer:FindFirstChild("Backpack")
+	local char = LocalPlayer and LocalPlayer.Character
+	return (bp and tool:IsDescendantOf(bp)) or (char and tool:IsDescendantOf(char))
+end
+
+local function startAutoStoreFruitAsync(fruitTool)
+	if STATE.StoringFruit or STATE.Stopped or not STATE.AutoStoreFruit then
+		return
+	end
+	if not isPhysicalFruitTool(fruitTool) then
+		return
+	end
+	STATE.StoringFruit = true
+	task.spawn(function()
+		local okRun = pcall(function()
+			local fruitName = tostring(fruitTool.Name)
+			STATE.Status = _vn("Ph~C3~A1t hi~E1~BB~87n Fruit -> ~C4~90ang c~E1~BA~A5t v~C3~A0o kho: ") .. fruitName
+			local char = LocalPlayer and LocalPlayer.Character
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			local prevTool = char and char:FindFirstChildOfClass("Tool")
+			if prevTool == fruitTool then
+				prevTool = nil
+			end
+
+			-- Step 1: Try explicit safe StoreFruit / KeepFruit remotes first
+			trySafeStoreFruitRemotes(fruitName)
+			task.wait(0.30)
+
+			-- Step 2: If still in Backpack/Character, equip -> Activate -> click native Store/Keep button
+			if isFruitStillInInventory(fruitTool) and char and hum and hum.Health > 0 then
+				pcall(function() hum:EquipTool(fruitTool) end)
+				task.wait(0.25)
+				if fruitTool.Parent == char then
+					pcall(fruitTool.Activate, fruitTool)
+					local clickedStore = false
+					local deadline = os.clock() + 1.8
+					while os.clock() < deadline and isFruitStillInInventory(fruitTool) and not STATE.Stopped do
+						local storeBtn = findFruitPopupButton("STORE")
+						if storeBtn then
+							clickGuiButton(storeBtn)
+							clickedStore = true
+							task.wait(0.35)
+							local confBtn = findFruitPopupButton("CONFIRM")
+							if confBtn then
+								clickGuiButton(confBtn)
+								task.wait(0.30)
+							end
+							break
+						end
+						task.wait(0.12)
+					end
+					if clickedStore then
+						task.wait(0.45)
+					end
+				end
+			end
+
+			if not isFruitStillInInventory(fruitTool) then
+				STATE.TotalFruitsStored = STATE.TotalFruitsStored + 1
+				STATE.Status = _vn("~C4~90~C3~A3 c~E1~BA~A5t Fruit v~C3~A0o kho ~C4~91~E1~BB~93: ") .. fruitName
+			else
+				local tries = (STATE.FruitRetryCounts[fruitTool] or 0) + 1
+				STATE.FruitRetryCounts[fruitTool] = tries
+				if tries >= 2 then
+					STATE.SkippedFruitTools[fruitTool] = true
+					local cancelBtn = findFruitPopupButton("CANCEL")
+					if cancelBtn then
+						clickGuiButton(cancelBtn)
+					end
+					if hum and fruitTool.Parent == char then
+						pcall(function() hum:UnequipTools() end)
+					end
+					STATE.Status = _vn("Kho ~C4~91~C3~A3 c~C3~B3/~C4~91~E1~BA~A7y -> B~E1~BB~8F qua c~E1~BA~A5t: ") .. fruitName
+				end
+			end
+
+			-- Re-equip previous combat tool cleanly
+			if prevTool and prevTool.Parent and hum and hum.Health > 0 then
+				pcall(function() hum:EquipTool(prevTool) end)
+			end
+		end)
+		STATE.StoringFruit = false
+	end)
+end
+
+-- ============================================================================
 -- MODULE 3: DUAL-WINDOW (04:19-04:25 & 08:50-08:53) TURBO SERVER BROWSER HOPPER
 -- ============================================================================
 local function getNowEpochSeconds()
@@ -2345,7 +2648,7 @@ local function dumpSimpleValue(val, depth)
 end
 
 local function copyBrowserProbeLog()
-	local out = { "=== ZxT HYDRA HOP v3.3 REMOTE PROBE ===" }
+	local out = { "=== ZxT HYDRA HOP v3.5 REMOTE PROBE ===" }
 	local function add(s) table.insert(out, tostring(s)) end
 	add("PlaceId=" .. tostring(game.PlaceId) .. " | JobId=" .. tostring(game.JobId))
 	add("NowEpoch=" .. tostring(math.floor(getNowEpochSeconds())) .. " | Hydra=" .. tostring(STATE.HydraStatusText))
@@ -2517,7 +2820,15 @@ local function stepMain(dt)
 		end
 		if STATE.Ui.ResetVisBtn and STATE.Ui.ResetVisBtn.Parent then
 			local remClear = math.max(0, clearInterval - (nowEpoch - (STATE.LastVisitedClearEpoch or nowEpoch)))
-			STATE.Ui.ResetVisBtn.Text = string.format(_vn("T~E1~BB~B1 x~C3~B3a l~E1~BB~8Bch s~E1~BB~AD SV (2p30) | C~C3~B2n: %02d:%02d"), math.floor(remClear / 60), remClear % 60)
+			STATE.Ui.ResetVisBtn.Text = string.format(_vn("T~E1~BB~B1 x~C3~B3a SV (2p30): %02d:%02d"), math.floor(remClear / 60), remClear % 60)
+		end
+	end
+
+	if STATE.AutoStoreFruit and not STATE.StoringFruit and STATE.Phase ~= "LOOTING" and (now - STATE.LastFruitScanAt) >= 1.15 then
+		STATE.LastFruitScanAt = now
+		local fTool = findStorableFruitTool()
+		if fTool then
+			startAutoStoreFruitAsync(fTool)
 		end
 	end
 
@@ -2903,6 +3214,19 @@ local function stepMain(dt)
 			end
 		end
 
+		if STATE.AutoStoreFruit then
+			if STATE.StoringFruit then
+				STATE.Status = _vn("~C4~90ang c~E1~BA~A5t Fruit v~C3~A0o kho ~C4~91~E1~BB~93 tr~C6~B0~E1~BB~9Bc khi Hop...")
+				return
+			end
+			local pendingFruit = findStorableFruitTool()
+			if pendingFruit then
+				startAutoStoreFruitAsync(pendingFruit)
+				STATE.Status = _vn("Ph~C3~A1t hi~E1~BB~87n Fruit m~E1~BB~9Bi! ~C4~90ang c~E1~BA~A5t kho tr~C6~B0~E1~BB~9Bc khi Hop...")
+				return
+			end
+		end
+
 		if now < (STATE.PostRewardHoldUntil or 0) then
 			STATE.Status = string.format(_vn("~C4~90~C3~A3 nh~E1~BA~ADn qu~C3~A0! Ch~E1~BB~9D ~E1~BB~95n ~C4~91~E1~BB~8Bnh r~E1~BB~93i Hop (%.1fs)..."), math.max(0, STATE.PostRewardHoldUntil - now))
 			return
@@ -3156,7 +3480,7 @@ local function buildUI()
 	titleLbl.Size = UDim2.new(1, -68, 1, 0)
 	titleLbl.Position = UDim2.fromOffset(10, 0)
 	titleLbl.BackgroundTransparency = 1
-	titleLbl.Text = "ZxT HYDRA HOP v3.3 (5 MOC CHUAN)"
+	titleLbl.Text = "ZxT HYDRA HOP v3.5 (AUTO FRUIT)"
 	titleLbl.Font = Enum.Font.GothamBold
 	titleLbl.TextSize = 11
 	titleLbl.TextColor3 = Color3.fromRGB(255, 225, 115)
@@ -3232,6 +3556,14 @@ local function buildUI()
 	lootNowBtn.TextColor3 = Color3.new(1, 1, 1)
 	Instance.new("UICorner", lootNowBtn).CornerRadius = UDim.new(0, 7)
 
+	local storeFruitBtn = Instance.new("TextButton", panel)
+	storeFruitBtn.Size = UDim2.new(0.5, -11, 0, 28)
+	storeFruitBtn.Position = UDim2.new(0.5, 3, 0, 222)
+	storeFruitBtn.Font = Enum.Font.GothamBold
+	storeFruitBtn.TextSize = 10
+	storeFruitBtn.TextColor3 = Color3.new(1, 1, 1)
+	Instance.new("UICorner", storeFruitBtn).CornerRadius = UDim.new(0, 7)
+
 	local function refreshToggleVisual()
 		if STATE.Enabled then
 			hopHydraBtn.BackgroundColor3 = Color3.fromRGB(32, 145, 92)
@@ -3261,27 +3593,34 @@ local function buildUI()
 			lootNowBtn.BackgroundColor3 = Color3.fromRGB(48, 54, 70)
 			lootNowBtn.Text = _vn("AUTO NH~E1~BA~B6T R~C6~AF~C6~A0NG: OFF")
 		end
+		if STATE.AutoStoreFruit then
+			storeFruitBtn.BackgroundColor3 = Color3.fromRGB(132, 72, 185)
+			storeFruitBtn.Text = _vn("AUTO C~E1~BA~A4T FRUIT: ON")
+		else
+			storeFruitBtn.BackgroundColor3 = Color3.fromRGB(48, 54, 70)
+			storeFruitBtn.Text = _vn("AUTO C~E1~BA~A4T FRUIT: OFF")
+		end
 	end
 	refreshToggleVisual()
 
 	local probeBtn = Instance.new("TextButton", panel)
-	probeBtn.Size = UDim2.new(0.5, -11, 0, 28)
-	probeBtn.Position = UDim2.new(0.5, 3, 0, 222)
+	probeBtn.Size = UDim2.new(0.32, -8, 0, 24)
+	probeBtn.Position = UDim2.fromOffset(8, 256)
 	probeBtn.BackgroundColor3 = Color3.fromRGB(70, 62, 118)
 	probeBtn.Font = Enum.Font.GothamBold
-	probeBtn.TextSize = 11
+	probeBtn.TextSize = 10
 	probeBtn.TextColor3 = Color3.new(1, 1, 1)
-	probeBtn.Text = "COPY LOG REMOTE"
-	Instance.new("UICorner", probeBtn).CornerRadius = UDim.new(0, 7)
+	probeBtn.Text = "COPY LOG"
+	Instance.new("UICorner", probeBtn).CornerRadius = UDim.new(0, 6)
 
 	local resetVisBtn = Instance.new("TextButton", panel)
-	resetVisBtn.Size = UDim2.new(1, -16, 0, 24)
-	resetVisBtn.Position = UDim2.fromOffset(8, 256)
+	resetVisBtn.Size = UDim2.new(0.68, -14, 0, 24)
+	resetVisBtn.Position = UDim2.new(0.32, 6, 0, 256)
 	resetVisBtn.BackgroundColor3 = Color3.fromRGB(40, 44, 58)
 	resetVisBtn.Font = Enum.Font.Gotham
 	resetVisBtn.TextSize = 10
 	resetVisBtn.TextColor3 = Color3.fromRGB(210, 220, 235)
-	resetVisBtn.Text = _vn("T~E1~BB~B1 x~C3~B3a l~E1~BB~8Bch s~E1~BB~AD SV (2p30) | C~C3~B2n: 02:30")
+	resetVisBtn.Text = _vn("T~E1~BB~B1 x~C3~B3a SV (2p30): 02:30")
 	Instance.new("UICorner", resetVisBtn).CornerRadius = UDim.new(0, 6)
 
 	hopHydraBtn.Activated:Connect(function()
@@ -3332,6 +3671,24 @@ local function buildUI()
 				STATE.Phase = STATE.Enabled and "HOP_SCAN" or "IDLE"
 			end
 			STATE.Status = _vn("Auto Nh~E1~BA~B7t R~C6~B0~C6~A1ng: OFF")
+		end
+		savePersistentState()
+		refreshToggleVisual()
+	end)
+
+	storeFruitBtn.Activated:Connect(function()
+		STATE.AutoStoreFruit = not STATE.AutoStoreFruit
+		if STATE.AutoStoreFruit then
+			table.clear(STATE.SkippedFruitTools)
+			table.clear(STATE.FruitRetryCounts)
+			STATE.LastFruitScanAt = -10
+			STATE.Status = _vn("Auto C~E1~BA~A5t Fruit: ON (Nh~E1~BA~ADn Fruit l~C3~A0 t~E1~BB~B1 b~E1~BB~8F v~C3~B4 kho ~C4~91~E1~BB~93)")
+			local fTool = findStorableFruitTool()
+			if fTool then
+				startAutoStoreFruitAsync(fTool)
+			end
+		else
+			STATE.Status = _vn("Auto C~E1~BA~A5t Fruit: OFF")
 		end
 		savePersistentState()
 		refreshToggleVisual()
@@ -3451,6 +3808,29 @@ if pGuiWatch then
 		end
 	end))
 end
+
+-- Instant Auto Store Fruit watcher on Backpack.ChildAdded
+local function bindFruitBackpackWatcher()
+	local bp = LocalPlayer and LocalPlayer:FindFirstChild("Backpack")
+	if bp then
+		table.insert(STATE.Connections, bp.ChildAdded:Connect(function(child)
+			if STATE.Stopped or not STATE.AutoStoreFruit then
+				return
+			end
+			if child:IsA("Tool") then
+				task.delay(0.35, function()
+					if not STATE.Stopped and STATE.AutoStoreFruit and isPhysicalFruitTool(child) then
+						startAutoStoreFruitAsync(child)
+					end
+				end)
+			end
+		end))
+	end
+end
+bindFruitBackpackWatcher()
+table.insert(STATE.Connections, LocalPlayer.CharacterAdded:Connect(function()
+	task.delay(0.6, bindFruitBackpackWatcher)
+end))
 
 table.insert(STATE.Connections, RunService.Heartbeat:Connect(function(dt)
 	stepMain(dt)
