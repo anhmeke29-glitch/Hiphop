@@ -1,5 +1,5 @@
--- Zaibeocuto x Traianimeirl | Standalone Hydra Hop + Auto Fight + Auto Loot + Auto Store Fruit Sea 2 v3.7
--- Fix Auto Store Fruit: Support 'Collect' Button + Sibling Eat/Drop/Decline Detection + Touch Tap Fallback | Repo Hiphop
+-- Zaibeocuto x Traianimeirl | Standalone Hydra Hop + Auto Fight + Auto Loot + Auto Store Fruit Sea 2 v3.8
+-- Fast 1-Shot Auto Store Fruit (No Re-Equip Loop, Instant Exit Once Stored, Zero Hop Delay) | Repo Hiphop
 local function _vn(s)
 	return (string.gsub(s, "~(%x%x)", function(h)
 		return string.char(tonumber(h, 16))
@@ -102,6 +102,7 @@ local STATE = {
 	AutoFightBoss = false,  -- Toggle: Teleport above Hydra & auto-attack (M1 + Z/X/C/V + Anti-Water)
 	AutoStoreFruit = true,  -- Default ON: Auto-store received Devil Fruit into inventory before hopping!
 	StoringFruit = false,
+	StoringFruitSince = 0,
 	LastFruitScanAt = -10,
 	TotalFruitsStored = 0,
 	SkippedFruitTools = setmetatable({}, { __mode = "k" }),
@@ -1733,7 +1734,7 @@ local function findFruitPopupButton(mode)
 						end
 					elseif mode == "CONFIRM" then
 						if string.find(sgLow, "fruit", 1, true) or string.find(sgLow, "eat", 1, true) or string.find(sgLow, "confirm", 1, true) then
-							if txt == "yes" or txt == "confirm" or txt == "accept" or txt == "ok" or txt == "collect" then
+							if txt == "yes" or txt == "confirm" or txt == "accept" or txt == "ok" then
 								return desc
 							end
 						end
@@ -1754,7 +1755,7 @@ end
 local function trySafeStoreFruitRemotes(fruitName)
 	local chest = ReplicatedStorage:FindFirstChild("Chest")
 	if not chest then
-		return
+		return false
 	end
 	local containers = {}
 	local rems = chest:FindFirstChild("Remotes")
@@ -1764,6 +1765,7 @@ local function trySafeStoreFruitRemotes(fruitName)
 		if funcs then table.insert(containers, funcs) end
 		if evs then table.insert(containers, evs) end
 	end
+	local firedAny = false
 	for _, cont in ipairs(containers) do
 		for _, obj in ipairs(cont:GetChildren()) do
 			local low = string.lower(obj.Name)
@@ -1773,6 +1775,7 @@ local function trySafeStoreFruitRemotes(fruitName)
 				and not string.find(low, "drop", 1, true)
 				and not string.find(low, "unstore", 1, true)
 			if isSafeStore then
+				firedAny = true
 				if obj:IsA("RemoteFunction") then
 					pcall(obj.InvokeServer, obj, fruitName)
 				elseif obj:IsA("RemoteEvent") then
@@ -1781,6 +1784,7 @@ local function trySafeStoreFruitRemotes(fruitName)
 			end
 		end
 	end
+	return firedAny
 end
 
 local function isFruitStillInInventory(tool)
@@ -1799,9 +1803,12 @@ local function startAutoStoreFruitAsync(fruitTool)
 	if not isPhysicalFruitTool(fruitTool) then
 		return
 	end
+	-- Lock this exact tool instance immediately so UnequipTools / Backpack.ChildAdded / HOP_SCAN NEVER re-equips it!
+	STATE.SkippedFruitTools[fruitTool] = true
 	STATE.StoringFruit = true
+	STATE.StoringFruitSince = os.clock()
 	task.spawn(function()
-		local okRun = pcall(function()
+		pcall(function()
 			local fruitName = tostring(fruitTool.Name)
 			STATE.Status = _vn("Ph~C3~A1t hi~E1~BB~87n Fruit -> ~C4~90ang c~E1~BA~A5t v~C3~A0o kho: ") .. fruitName
 			local char = LocalPlayer and LocalPlayer.Character
@@ -1811,36 +1818,44 @@ local function startAutoStoreFruitAsync(fruitTool)
 				prevTool = nil
 			end
 
-			-- Step 1: Try explicit safe StoreFruit / KeepFruit remotes first
-			trySafeStoreFruitRemotes(fruitName)
-			task.wait(0.30)
+			-- Step 1: Try explicit safe Collect/Store remote only if present (no wasted wait if none found)
+			if trySafeStoreFruitRemotes(fruitName) then
+				task.wait(0.20)
+			end
 
-			-- Step 2: If still in Backpack/Character, equip -> Activate -> click native Collect/Store/Keep button
+			-- Step 2: Fast 1-shot equip -> Activate -> click Collect ONCE -> exit immediately when stored!
 			if isFruitStillInInventory(fruitTool) and char and hum and hum.Health > 0 then
-				pcall(function() hum:EquipTool(fruitTool) end)
-				task.wait(0.28)
+				if fruitTool.Parent ~= char then
+					pcall(function() hum:EquipTool(fruitTool) end)
+					task.wait(0.18)
+				end
 				if fruitTool.Parent == char then
 					pcall(fruitTool.Activate, fruitTool)
 					local clickedStore = false
-					local clicks = 0
-					local deadline = os.clock() + 2.2
-					while os.clock() < deadline and isFruitStillInInventory(fruitTool) and not STATE.Stopped do
+					local waitPopupUntil = os.clock() + 1.15
+					while os.clock() < waitPopupUntil and isFruitStillInInventory(fruitTool) and not STATE.Stopped do
 						local storeBtn = findFruitPopupButton("STORE")
-						if storeBtn and clicks < 2 then
+						if storeBtn then
 							clickGuiButton(storeBtn)
 							clickedStore = true
-							clicks = clicks + 1
-							task.wait(0.40)
-							local confBtn = findFruitPopupButton("CONFIRM")
-							if confBtn then
-								clickGuiButton(confBtn)
-								task.wait(0.35)
-							end
+							break
 						end
-						task.wait(0.15)
+						task.wait(0.08)
 					end
 					if clickedStore then
-						task.wait(0.45)
+						-- Wait briefly for confirmation popup or tool removal; exit IMMEDIATELY the instant tool vanishes!
+						local confirmUntil = os.clock() + 0.85
+						local clickedConfirm = false
+						while os.clock() < confirmUntil and isFruitStillInInventory(fruitTool) and not STATE.Stopped do
+							if not clickedConfirm then
+								local confBtn = findFruitPopupButton("CONFIRM")
+								if confBtn then
+									clickGuiButton(confBtn)
+									clickedConfirm = true
+								end
+							end
+							task.wait(0.08)
+						end
 					end
 				end
 			end
@@ -1849,19 +1864,15 @@ local function startAutoStoreFruitAsync(fruitTool)
 				STATE.TotalFruitsStored = STATE.TotalFruitsStored + 1
 				STATE.Status = _vn("~C4~90~C3~A3 c~E1~BA~A5t Fruit v~C3~A0o kho ~C4~91~E1~BB~93: ") .. fruitName
 			else
-				local tries = (STATE.FruitRetryCounts[fruitTool] or 0) + 1
-				STATE.FruitRetryCounts[fruitTool] = tries
-				if tries >= 2 then
-					STATE.SkippedFruitTools[fruitTool] = true
-					local cancelBtn = findFruitPopupButton("CANCEL")
-					if cancelBtn then
-						clickGuiButton(cancelBtn)
-					end
-					if hum and fruitTool.Parent == char then
-						pcall(function() hum:UnequipTools() end)
-					end
-					STATE.Status = _vn("Kho ~C4~91~C3~A3 c~C3~B3/~C4~91~E1~BA~A7y -> B~E1~BB~8F qua c~E1~BA~A5t: ") .. fruitName
+				-- Already owned / storage full: close popup & unequip cleanly right away (no second retry!)
+				local cancelBtn = findFruitPopupButton("CANCEL")
+				if cancelBtn then
+					clickGuiButton(cancelBtn)
 				end
+				if hum and fruitTool.Parent == char then
+					pcall(function() hum:UnequipTools() end)
+				end
+				STATE.Status = _vn("Kho ~C4~91~C3~A3 ~C4~91~E1~BA~A7y/tr~C3~B9ng -> B~E1~BB~8F qua, Hop ti~E1~BA~BFp: ") .. fruitName
 			end
 
 			-- Re-equip previous combat tool cleanly
@@ -1870,6 +1881,7 @@ local function startAutoStoreFruitAsync(fruitTool)
 			end
 		end)
 		STATE.StoringFruit = false
+		STATE.StoringFruitSince = 0
 	end)
 end
 
@@ -2675,7 +2687,7 @@ local function dumpSimpleValue(val, depth)
 end
 
 local function copyBrowserProbeLog()
-	local out = { "=== ZxT HYDRA HOP v3.7 REMOTE PROBE ===" }
+	local out = { "=== ZxT HYDRA HOP v3.8 REMOTE PROBE ===" }
 	local function add(s) table.insert(out, tostring(s)) end
 	add("PlaceId=" .. tostring(game.PlaceId) .. " | JobId=" .. tostring(game.JobId))
 	add("NowEpoch=" .. tostring(math.floor(getNowEpochSeconds())) .. " | Hydra=" .. tostring(STATE.HydraStatusText))
@@ -3232,8 +3244,12 @@ local function stepMain(dt)
 
 		if STATE.AutoStoreFruit then
 			if STATE.StoringFruit then
-				STATE.Status = _vn("~C4~90ang c~E1~BA~A5t Fruit v~C3~A0o kho ~C4~91~E1~BB~93 tr~C6~B0~E1~BB~9Bc khi Hop...")
-				return
+				if (now - (STATE.StoringFruitSince or now)) < 2.5 then
+					STATE.Status = _vn("~C4~90ang c~E1~BA~A5t Fruit v~C3~A0o kho ~C4~91~E1~BB~93 tr~C6~B0~E1~BB~9Bc khi Hop...")
+					return
+				else
+					STATE.StoringFruit = false
+				end
 			end
 			local pendingFruit = findStorableFruitTool()
 			if pendingFruit then
@@ -3496,7 +3512,7 @@ local function buildUI()
 	titleLbl.Size = UDim2.new(1, -68, 1, 0)
 	titleLbl.Position = UDim2.fromOffset(10, 0)
 	titleLbl.BackgroundTransparency = 1
-	titleLbl.Text = "ZxT HYDRA HOP v3.7 (COLLECT)"
+	titleLbl.Text = "ZxT HYDRA HOP v3.8 (FAST FRUIT)"
 	titleLbl.Font = Enum.Font.GothamBold
 	titleLbl.TextSize = 11
 	titleLbl.TextColor3 = Color3.fromRGB(255, 225, 115)
